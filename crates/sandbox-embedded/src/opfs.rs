@@ -85,21 +85,29 @@ pub async fn clear() -> Result<(), SandboxError> {
 
 #[cfg(target_family = "wasm")]
 async fn directory() -> Result<Option<web_sys::FileSystemDirectoryHandle>, SandboxError> {
-    let Some(storage) = web_sys::window()
-        .map(|window| window.navigator().storage())
-        .filter(|storage| {
-            js_sys::Reflect::get(storage, &wasm_bindgen::JsValue::from_str("getDirectory"))
-                .map(|value| value.is_function())
-                .unwrap_or(false)
-        })
-    else {
-        return Ok(None);
+    let storage = match js_sys::global().dyn_into::<web_sys::Window>() {
+        Ok(window) => window.navigator().storage(),
+        Err(global) => global
+            .dyn_into::<web_sys::WorkerGlobalScope>()
+            .map_err(|error| transport("resolve worker scope", error.into()))?
+            .navigator()
+            .storage(),
     };
-    let promise = storage.get_directory();
-    let value = wasm_bindgen_futures::JsFuture::from(promise)
+    let get_directory =
+        js_sys::Reflect::get(&storage, &wasm_bindgen::JsValue::from_str("getDirectory"))
+            .map_err(|error| transport("resolve getDirectory", error))?;
+    if !get_directory.is_function() {
+        return Err(SandboxError::Other(
+            "opfs: StorageManager.getDirectory is unavailable in this context".to_owned(),
+        ));
+    }
+    let value = wasm_bindgen_futures::JsFuture::from(storage.get_directory())
         .await
         .map_err(|error| transport("open", error))?;
-    Ok(value.dyn_into::<web_sys::FileSystemDirectoryHandle>().ok())
+    value
+        .dyn_into::<web_sys::FileSystemDirectoryHandle>()
+        .map(Some)
+        .map_err(|error| transport("open directory handle", error))
 }
 
 #[cfg(target_family = "wasm")]
