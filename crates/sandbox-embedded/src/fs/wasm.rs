@@ -1,65 +1,64 @@
 //! The browser half of [`crate::fs`].
 //!
-//! `vfs::MemoryFS` gives synchronous file I/O inside a dedicated worker, which
-//! is what lets the shell stay synchronous. Persistence is somebody else's job:
-//! see `crate::snapshot` for the format and `crate::opfs` for the transport.
+//! Files and directories live in sorted maps, so construction and I/O need no
+//! host clock or other operating-system service. Persistence remains split
+//! between [`crate::snapshot`] and [`crate::opfs`].
 
 use super::{DirEntry, SandboxFs, SandboxPath};
+use crate::fs::SANDBOX_ROOT;
 use crate::snapshot::Snapshot;
 use sandbox_core::error::SandboxError;
-use std::io::{Read, Write};
-use vfs::{MemoryFS, VfsPath};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Error, ErrorKind};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+#[derive(Debug)]
+struct MemoryState {
+    files: BTreeMap<String, Vec<u8>>,
+    directories: BTreeSet<String>,
+}
+
+impl MemoryState {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            directories: BTreeSet::from([String::new()]),
+        }
+    }
+}
 
 /// An in-memory sandbox for the browser.
-///
-/// The host hydrates this from OPFS before the first turn and flushes it after
-/// a tool settles. Keeping the working copy in memory is what makes the shell
-/// synchronous: OPFS's async handle API cannot serve a synchronous `read`.
 pub struct MemoryFs {
-    root: VfsPath,
+    state: RwLock<MemoryState>,
 }
 
 impl MemoryFs {
     /// Create an empty sandbox.
     pub fn new() -> Self {
         Self {
-            root: MemoryFS::new().into(),
+            state: RwLock::new(MemoryState::new()),
         }
     }
 
-    fn vfs<E: std::fmt::Display>(error: E) -> SandboxError {
-        SandboxError::Other(format!("sandbox filesystem: {error}"))
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, MemoryState>, SandboxError> {
+        self.state
+            .read()
+            .map_err(|_| SandboxError::Other("memory filesystem lock is poisoned".to_owned()))
     }
 
-    fn at(&self, path: &SandboxPath) -> Result<VfsPath, SandboxError> {
-        let relative = path.as_relative();
-        if relative == "." {
-            return Ok(self.root.clone());
-        }
-        match self.root.join(&relative) {
-            Ok(joined) => Ok(joined),
-            Err(error) => Err(Self::vfs(format!("cannot address {relative}: {error}"))),
-        }
+    fn write_state(&self) -> Result<RwLockWriteGuard<'_, MemoryState>, SandboxError> {
+        self.state
+            .write()
+            .map_err(|_| SandboxError::Other("memory filesystem lock is poisoned".to_owned()))
     }
 
     /// Replace the whole tree from a snapshot.
-    ///
-    /// This is the ingest half of hydration: the host reads OPFS
-    /// asynchronously, decodes it, and hands the result here. Keeping it
-    /// synchronous is deliberate — [`SandboxFs`] is synchronous, and making the
-    /// trait async to accommodate one backend would push `?Send` and `.await`
-    /// through every command.
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), SandboxError> {
-        self.root = MemoryFS::new().into();
+        self.state = RwLock::new(MemoryState::new());
         for file in &snapshot.files {
             let relative = file.path.trim_start_matches('/');
-            let target = self
-                .root
-                .join(relative)
-                .map_err(|error| Self::vfs(format!("{}: {error}", file.path)))?;
-            target.parent().create_dir_all().map_err(Self::vfs)?;
-            let mut handle = target.create_file().map_err(Self::vfs)?;
-            handle.write_all(&file.bytes).map_err(Self::vfs)?;
+            let path = super::resolve(SANDBOX_ROOT, relative)?;
+            self.write(&path, &file.bytes)?;
         }
         Ok(())
     }
@@ -73,85 +72,148 @@ impl Default for MemoryFs {
 
 impl SandboxFs for MemoryFs {
     fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError> {
-        let mut file = self.at(path)?.open_file().map_err(Self::vfs)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).map_err(Self::vfs)?;
-        Ok(buffer)
+        let key = key(path);
+        let state = self.read_state()?;
+        if state.directories.contains(&key) {
+            return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
+        }
+        state
+            .files
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| io(ErrorKind::NotFound, format!("file not found: {key}")))
     }
 
     fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
-        let target = self.at(path)?;
-        target.parent().create_dir_all().map_err(Self::vfs)?;
-        let mut file = target.create_file().map_err(Self::vfs)?;
-        file.write_all(contents).map_err(Self::vfs)?;
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if state.directories.contains(&key) {
+            return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
+        }
+        create_parents(&mut state, &key)?;
+        state.files.insert(key, contents.to_vec());
         Ok(())
     }
 
-    /// Create a file, refusing one that exists.
-    ///
-    /// A memory filesystem has no `O_EXCL`, and it does not need one: one
-    /// worker owns the sandbox under a Web Lock, and the filesystem is
-    /// synchronous, so two creates cannot interleave. The check is here for
-    /// the error message, not for the race.
     fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
-        if self.exists(path) {
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if state.files.contains_key(&key) || state.directories.contains(&key) {
             return Err(SandboxError::Other(format!(
                 "file already exists: {}. Use edit_file to modify existing files.",
                 path.as_relative()
             )));
         }
-        self.write(path, contents)
-    }
-
-    fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
-        self.at(path)?.remove_file().map_err(Self::vfs)?;
+        create_parents(&mut state, &key)?;
+        state.files.insert(key, contents.to_vec());
         Ok(())
     }
 
+    fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if state.directories.contains(&key) {
+            return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
+        }
+        state
+            .files
+            .remove(&key)
+            .map(|_| ())
+            .ok_or_else(|| io(ErrorKind::NotFound, format!("file not found: {key}")))
+    }
+
     fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
-        self.at(path)?.remove_dir_all().map_err(Self::vfs)?;
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if !state.directories.contains(&key) {
+            return Err(io(
+                ErrorKind::NotFound,
+                format!("directory not found: {key}"),
+            ));
+        }
+        state.files.retain(|candidate, _| !within(candidate, &key));
+        state
+            .directories
+            .retain(|candidate| candidate.is_empty() || !within(candidate, &key));
         Ok(())
     }
 
     fn create_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
-        self.at(path)?.create_dir_all().map_err(Self::vfs)?;
-        Ok(())
+        let key = key(path);
+        let mut state = self.write_state()?;
+        create_directory(&mut state, &key)
     }
 
     fn list(&self, path: &SandboxPath) -> Result<Vec<DirEntry>, SandboxError> {
-        let dir = self.at(path)?;
-        let mut entries = Vec::new();
-        for child in dir.read_dir().map_err(Self::vfs)? {
-            let name = child.filename();
-            let is_dir = child.is_dir().unwrap_or(false);
-            let size = if is_dir {
-                0
-            } else {
-                child.metadata().map(|m| m.len).unwrap_or(0)
-            };
-            entries.push(DirEntry { name, is_dir, size });
+        let key = key(path);
+        let state = self.read_state()?;
+        if !state.directories.contains(&key) {
+            return Err(io(
+                ErrorKind::NotFound,
+                format!("directory not found: {key}"),
+            ));
         }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
+        let mut entries = BTreeMap::new();
+        for (candidate, bytes) in &state.files {
+            if parent(candidate) == key {
+                entries.insert(
+                    name(candidate).to_owned(),
+                    DirEntry {
+                        name: name(candidate).to_owned(),
+                        is_dir: false,
+                        size: bytes.len() as u64,
+                    },
+                );
+            }
+        }
+        for candidate in &state.directories {
+            if candidate != &key && parent(candidate) == key {
+                entries.insert(
+                    name(candidate).to_owned(),
+                    DirEntry {
+                        name: name(candidate).to_owned(),
+                        is_dir: true,
+                        size: 0,
+                    },
+                );
+            }
+        }
+        Ok(entries.into_values().collect())
     }
 
     fn exists(&self, path: &SandboxPath) -> bool {
-        self.at(path)
-            .ok()
-            .and_then(|p| p.exists().ok())
-            .unwrap_or(false)
+        let key = key(path);
+        let state = self
+            .state
+            .read()
+            .expect("bug: memory filesystem lock poisoned during exists");
+        state.files.contains_key(&key) || state.directories.contains(&key)
     }
 
     fn is_dir(&self, path: &SandboxPath) -> bool {
-        self.at(path)
-            .ok()
-            .and_then(|p| p.is_dir().ok())
-            .unwrap_or(false)
+        self.state
+            .read()
+            .expect("bug: memory filesystem lock poisoned during is_dir")
+            .directories
+            .contains(&key(path))
     }
 
     fn rename(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
-        let target = self.at(to)?;
-        self.at(from)?.move_file(&target).map_err(Self::vfs)?;
+        let source = key(from);
+        let destination = key(to);
+        let mut state = self.write_state()?;
+        if state.directories.contains(&destination) {
+            return Err(io(
+                ErrorKind::InvalidInput,
+                format!("not a file: {destination}"),
+            ));
+        }
+        ensure_parent(&state, &destination)?;
+        let bytes = state
+            .files
+            .remove(&source)
+            .ok_or_else(|| io(ErrorKind::NotFound, format!("file not found: {source}")))?;
+        state.files.insert(destination, bytes);
         Ok(())
     }
 
@@ -159,4 +221,69 @@ impl SandboxFs for MemoryFs {
         let contents = self.read(from)?;
         self.write(to, &contents)
     }
+}
+
+fn key(path: &SandboxPath) -> String {
+    match path.as_relative() {
+        relative if relative == "." => String::new(),
+        relative => relative,
+    }
+}
+
+fn name(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+fn parent(key: &str) -> String {
+    key.rsplit_once('/')
+        .map_or_else(String::new, |(parent, _)| parent.to_owned())
+}
+
+fn within(candidate: &str, root: &str) -> bool {
+    root.is_empty() || candidate == root || candidate.starts_with(&format!("{root}/"))
+}
+
+fn create_parents(state: &mut MemoryState, key: &str) -> Result<(), SandboxError> {
+    let parent = parent(key);
+    create_directory(state, &parent)
+}
+
+fn create_directory(state: &mut MemoryState, key: &str) -> Result<(), SandboxError> {
+    if state.files.contains_key(key) {
+        return Err(io(
+            ErrorKind::InvalidInput,
+            format!("not a directory: {key}"),
+        ));
+    }
+    let mut current = String::new();
+    for component in key.split('/').filter(|component| !component.is_empty()) {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(component);
+        if state.files.contains_key(&current) {
+            return Err(io(
+                ErrorKind::InvalidInput,
+                format!("not a directory: {current}"),
+            ));
+        }
+        state.directories.insert(current.clone());
+    }
+    Ok(())
+}
+
+fn ensure_parent(state: &MemoryState, key: &str) -> Result<(), SandboxError> {
+    let parent = parent(key);
+    if state.directories.contains(&parent) {
+        Ok(())
+    } else {
+        Err(io(
+            ErrorKind::NotFound,
+            format!("directory not found: {parent}"),
+        ))
+    }
+}
+
+fn io(kind: ErrorKind, message: String) -> SandboxError {
+    SandboxError::Io(Error::new(kind, message))
 }

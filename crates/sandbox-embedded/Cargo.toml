@@ -63,7 +63,6 @@ getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 cap-std = "4"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-vfs = "0.12"
 # The OPFS transport (`src/opfs.rs`). Only the transport is async; the
 # filesystem itself stays synchronous by design.
 web-sys = { version = "0.3", features = [
