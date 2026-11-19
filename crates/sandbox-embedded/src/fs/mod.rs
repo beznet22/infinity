@@ -1,0 +1,449 @@
+//! A jailed, session-scoped virtual filesystem.
+//!
+//! Two implementations, one trait: `MemoryFs` for the browser (backed by `vfs`,
+//! hydrated from and flushed to OPFS by the host) and `CapFs` for native
+//! targets (backed by `cap-std`, so isolation is enforced by descriptors rather
+//! than by string comparison).
+//!
+//! Every path is resolved through [`SandboxPath`], which is the only place a
+//! caller-supplied string becomes a filesystem path. That is deliberate: a
+//! second resolution site would be a second place to get traversal wrong.
+
+use std::fmt;
+
+use sandbox_core::error::SandboxError;
+
+/// The virtual root every sandbox is mounted at.
+pub const SANDBOX_ROOT: &str = "/workspace";
+
+/// A resolved path inside a sandbox.
+///
+/// Constructed only by [`resolve`], so holding one is proof the path stayed
+/// inside the sandbox. Components are normalised: `.` is dropped, `..` is an
+/// error rather than a silent escape.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SandboxPath {
+    /// Components below the root, never empty and never containing `..`.
+    segments: Vec<String>,
+}
+
+impl SandboxPath {
+    /// The path relative to the sandbox root, slash-separated.
+    /// The root itself renders as `.`.
+    pub fn as_relative(&self) -> String {
+        if self.segments.is_empty() {
+            ".".to_owned()
+        } else {
+            self.segments.join("/")
+        }
+    }
+
+    /// The absolute virtual path, always under [`SANDBOX_ROOT`].
+    pub fn as_virtual(&self) -> String {
+        if self.segments.is_empty() {
+            SANDBOX_ROOT.to_owned()
+        } else {
+            format!("{SANDBOX_ROOT}/{}", self.segments.join("/"))
+        }
+    }
+
+    /// The final path segment, or the root's name.
+    pub fn file_name(&self) -> &str {
+        self.segments.last().map_or("workspace", String::as_str)
+    }
+}
+
+impl fmt::Display for SandboxPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_virtual())
+    }
+}
+
+/// Resolve a caller-supplied path against a virtual working directory.
+///
+/// `cwd` is a virtual absolute path (`/workspace/notes`); `requested` may be
+/// relative to it or absolute within the sandbox. Both are normalised, and any
+/// attempt to leave the sandbox is an error — the same rule
+/// `ProcessSandboxExecutor::resolve` applies, so callers see one vocabulary.
+pub fn resolve(cwd: &str, requested: &str) -> Result<SandboxPath, SandboxError> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Err(SandboxError::Other("empty path".to_owned()));
+    }
+    // A Windows-style prefix or a NUL byte is not a sandbox path. Rejecting
+    // these by inspection keeps behaviour identical on every host.
+    if requested.contains('\0') || requested.contains('\\') {
+        return Err(SandboxError::Other(format!(
+            "path must stay inside the sandbox: {requested}"
+        )));
+    }
+
+    let base = strip_root(cwd);
+    let mut segments: Vec<String> = if requested.starts_with('/') {
+        Vec::new()
+    } else {
+        base
+    };
+    let incoming = strip_root(&normalise_slashes(requested));
+
+    for component in incoming {
+        match component.as_str() {
+            "." => {}
+            ".." => {
+                // Popping past the root is an escape attempt, not a no-op.
+                if segments.pop().is_none() {
+                    return Err(SandboxError::Other(format!(
+                        "path must stay inside the sandbox: {requested}"
+                    )));
+                }
+            }
+            _ => segments.push(component),
+        }
+    }
+
+    Ok(SandboxPath { segments })
+}
+
+/// The root itself is not a component; everything under it is.
+fn strip_root(path: &str) -> Vec<String> {
+    let trimmed = path.strip_prefix(SANDBOX_ROOT).unwrap_or(path);
+    let trimmed = trimmed.trim_start_matches('/');
+    trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn normalise_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut last_was_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !last_was_slash {
+                out.push(ch);
+            }
+            last_was_slash = true;
+        } else {
+            out.push(ch);
+            last_was_slash = false;
+        }
+    }
+    out
+}
+
+/// A directory entry as the shell sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Name only, not a path.
+    pub name: String,
+    /// Whether this entry is a directory.
+    pub is_dir: bool,
+    /// Size in bytes; `0` for directories.
+    pub size: u64,
+}
+
+/// The filesystem a sandbox operates on.
+///
+/// Deliberately small and synchronous: the shell dispatcher is synchronous by
+/// design (it runs inside a single turn slice), and every backend can serve a
+/// synchronous call. An async trait here would force `?Send` gymnastics on wasm
+/// for no benefit.
+pub trait SandboxFs: Send + Sync {
+    /// Read a whole file.
+    fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError>;
+
+    /// Write a whole file, creating parent directories.
+    fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
+
+    /// Create a file, failing if it already exists.
+    ///
+    /// The existence test and the creation must be one operation, so two
+    /// concurrent callers cannot both pass a check — the `O_CREAT|O_EXCL`
+    /// guarantee. A default of `exists()`-then-`write()` would reintroduce the
+    /// TOCTOU race this method exists to avoid, so there is no default.
+    fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
+
+    /// Remove a file. Directories require [`SandboxFs::remove_dir_all`].
+    fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError>;
+
+    /// Remove a directory and everything under it.
+    fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError>;
+
+    /// Create a directory and its parents. Succeeds if it already exists.
+    fn create_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError>;
+
+    /// List a directory, sorted for determinism.
+    fn list(&self, path: &SandboxPath) -> Result<Vec<DirEntry>, SandboxError>;
+
+    /// Whether the path exists, without distinguishing file from directory.
+    fn exists(&self, path: &SandboxPath) -> bool;
+
+    /// Whether the path is a directory.
+    fn is_dir(&self, path: &SandboxPath) -> bool;
+
+    /// Rename or move a file within the sandbox.
+    fn rename(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError>;
+
+    /// Copy a file within the sandbox.
+    fn copy(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError>;
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub use native::CapFs;
+#[cfg(target_family = "wasm")]
+mod wasm;
+#[cfg(target_family = "wasm")]
+pub use wasm::MemoryFs;
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use super::{DirEntry, SandboxFs, SandboxPath};
+    use cap_std::fs::Dir;
+    use sandbox_core::error::SandboxError;
+    use std::io::{Read, Write};
+
+    /// A sandbox rooted at a `cap-std` directory handle.
+    ///
+    /// Isolation is enforced by the descriptor: a relative path handed to
+    /// `Dir` cannot address anything outside it, so `..` is refused by the OS
+    /// rather than by a string check. [`SandboxPath`] still normalises first,
+    /// so callers get one error message instead of two.
+    pub struct CapFs {
+        dir: Dir,
+    }
+
+    impl CapFs {
+        /// The directory name a sandbox lives under, per host.
+        ///
+        /// Written once here so a Tauri host, an Android worker and a headless
+        /// task cannot each invent their own. The caller supplies the base —
+        /// `app_local_data_dir()` on Tauri, the app's files dir on Android —
+        /// because resolving it needs a host handle this crate must not depend
+        /// on.
+        pub const WORKSPACE_DIR: &'static str = "agent_workspace";
+
+        /// Open a sandbox rooted at `path`, creating the directory if missing.
+        pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, SandboxError> {
+            let path = path.as_ref();
+            std::fs::create_dir_all(path)?;
+            let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+            Ok(Self { dir })
+        }
+
+        /// Open the sandbox inside a host's local data directory.
+        ///
+        /// `data_dir` is the host's own answer — `app_local_data_dir()?.` on
+        /// Tauri — and the sandbox lives at `<data_dir>/agent_workspace`. This
+        /// is the constructor a desktop or Android host should call; `open` is
+        /// for a caller that already knows the exact path (tests, a CLI).
+        pub fn open_in(data_dir: impl AsRef<std::path::Path>) -> Result<Self, SandboxError> {
+            Self::open(data_dir.as_ref().join(Self::WORKSPACE_DIR))
+        }
+
+        fn io(&self, path: &SandboxPath) -> std::io::Result<cap_std::fs::File> {
+            self.dir.open(path.as_relative())
+        }
+    }
+
+    impl SandboxFs for CapFs {
+        fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError> {
+            let mut file = self.io(path)?;
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer)?;
+            Ok(buffer)
+        }
+
+        fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let relative = path.as_relative();
+            if let Some(parent) = std::path::Path::new(&relative).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.dir.create_dir_all(parent)?;
+            }
+            let mut file = self.dir.create(relative)?;
+            file.write_all(contents)?;
+            Ok(())
+        }
+
+        fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let relative = path.as_relative();
+            if let Some(parent) = std::path::Path::new(&relative).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.dir.create_dir_all(parent)?;
+            }
+            // `create_new` is `O_CREAT|O_EXCL` relative to the descriptor: one
+            // operation, and it refuses to follow a symlink in any component.
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = self
+                .dir
+                .open_with(&relative, &options)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => SandboxError::Other(format!(
+                        "file already exists: {relative}. Use edit_file to modify existing files."
+                    )),
+                    _ => SandboxError::Io(error),
+                })?;
+            file.write_all(contents)?;
+            Ok(())
+        }
+
+        fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            self.dir.remove_file(path.as_relative())?;
+            Ok(())
+        }
+
+        fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            self.dir.remove_dir_all(path.as_relative())?;
+            Ok(())
+        }
+
+        fn create_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            self.dir.create_dir_all(path.as_relative())?;
+            Ok(())
+        }
+
+        fn list(&self, path: &SandboxPath) -> Result<Vec<DirEntry>, SandboxError> {
+            let mut entries = Vec::new();
+            for entry in self.dir.read_dir(path.as_relative())? {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                entries.push(DirEntry {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    is_dir: metadata.is_dir(),
+                    size: metadata.len(),
+                });
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(entries)
+        }
+
+        fn exists(&self, path: &SandboxPath) -> bool {
+            self.dir.metadata(path.as_relative()).is_ok()
+        }
+
+        fn is_dir(&self, path: &SandboxPath) -> bool {
+            self.dir
+                .metadata(path.as_relative())
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        }
+
+        fn rename(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
+            self.dir
+                .rename(from.as_relative(), &self.dir, to.as_relative())?;
+            Ok(())
+        }
+
+        fn copy(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
+            let relative = to.as_relative();
+            if let Some(parent) = std::path::Path::new(&relative).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.dir.create_dir_all(parent)?;
+            }
+            let mut source = self.io(from)?;
+            let mut target = self.dir.create(relative)?;
+            std::io::copy(&mut source, &mut target)?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    //! One sandbox per test, torn down automatically.
+    //!
+    //! Shared by every command module so a test cannot accidentally write into
+    //! another test's workspace — the defect a single fixed temp path would
+    //! cause on a parallel test run.
+
+    use super::{SandboxFs, SandboxPath, resolve};
+
+    /// A fresh sandbox, and the temp dir holding it on native targets.
+    /// The caller must keep the second element alive for the duration of the
+    /// test; dropping it removes the directory.
+    pub fn memory() -> (Box<dyn SandboxFs>, Option<tempfile::TempDir>) {
+        #[cfg(target_family = "wasm")]
+        {
+            (Box::new(super::MemoryFs::new()), None)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fs = super::CapFs::open(dir.path()).expect("open sandbox");
+            (Box::new(fs), Some(dir))
+        }
+    }
+
+    /// Resolve a path from the sandbox root.
+    pub fn at(path: &str) -> SandboxPath {
+        resolve(super::SANDBOX_ROOT, path).expect("resolve")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_path_resolves_against_the_cwd() {
+        let path = resolve("/workspace/notes", "todo.txt").expect("resolve");
+        assert_eq!(path.as_virtual(), "/workspace/notes/todo.txt");
+    }
+
+    #[test]
+    fn an_absolute_path_is_taken_from_the_root() {
+        let path = resolve("/workspace/notes", "/workspace/a/b.txt").expect("resolve");
+        assert_eq!(path.as_virtual(), "/workspace/a/b.txt");
+    }
+
+    #[test]
+    fn parent_traversal_out_of_the_root_is_refused() {
+        for attempt in ["../x", "/workspace/../etc/passwd", "a/../../b"] {
+            let outcome = resolve("/workspace", attempt);
+            assert!(
+                outcome.is_err(),
+                "an escape attempt must be an error, not a silent clamp: {attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_path_or_nul_byte_is_refused() {
+        for attempt in [r"C:\windows\system32", "notes\0/x"] {
+            assert!(resolve("/workspace", attempt).is_err(), "{attempt}");
+        }
+    }
+
+    #[test]
+    fn a_single_dot_inside_the_root_stays_put() {
+        let path = resolve("/workspace/a/b", "../c").expect("resolve");
+        assert_eq!(path.as_virtual(), "/workspace/a/c");
+    }
+
+    #[test]
+    fn the_root_itself_is_addressable() {
+        assert_eq!(
+            resolve("/workspace", ".").expect("resolve").as_relative(),
+            "."
+        );
+        assert_eq!(
+            resolve("/workspace", "/workspace")
+                .expect("resolve")
+                .as_virtual(),
+            SANDBOX_ROOT
+        );
+    }
+
+    #[test]
+    fn open_in_places_the_sandbox_under_agent_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs = CapFs::open_in(dir.path()).expect("open_in");
+        use crate::fs::tests_support::at;
+        fs.write(&at("a.txt"), b"x").expect("write");
+        assert!(dir.path().join("agent_workspace").join("a.txt").exists());
+    }
+}

@@ -693,7 +693,7 @@ where
         None
     };
 
-    if modifies {
+    if modifies && state.backend.publishes_on_push() {
         state
             .backend
             .push_sandbox(&sandbox_dir, group_id, description_ref)
@@ -835,6 +835,17 @@ async fn handle_execute_command_streaming_inner<
 ) -> Result<(), SandboxError> {
     let args: ExecuteCommandArgs = serde_json::from_value(invocation.arguments.clone())
         .map_err(|e| SandboxError::Other(format!("invalid arguments: {e}")))?;
+
+    // A backend that cannot spawn a process must say so before any work
+    // starts: running the rest of this handler would create a sandbox, then
+    // fail on `spawn_command` with a message about a child process the host
+    // never had.
+    if !state.backend.supports_spawn() {
+        return Err(SandboxError::CommandError(
+            "execute_command is unavailable: this sandbox backend runs commands in-process"
+                .to_owned(),
+        ));
+    }
 
     let repo_state = state
         .metadata
@@ -1314,10 +1325,9 @@ async fn handle_read_file<B: SandboxBackend, M: MetadataStore, C: CallbackClient
         invocation,
         None,
         |sandbox_dir| async move {
-            let file_path = sandbox_dir.join(&args.path);
-            let bytes = tokio::fs::read(&file_path)
-                .await
-                .map_err(SandboxError::Io)?;
+            // Through the backend, not `tokio::fs`: a backend whose filesystem
+            // is not a host directory still has to serve this tool.
+            let bytes = state.backend.read_file(&sandbox_dir, &args.path).await?;
 
             // Detect images by content (not extension) so mislabeled or
             // extension-less files are still classified correctly. Image
@@ -1577,19 +1587,28 @@ async fn handle_edit_file<B: SandboxBackend, M: MetadataStore, C: CallbackClient
         invocation,
         None,
         |sandbox_dir| async move {
-            // Resolve symlinks / `..` / absolute paths and reject anything that
-            // lands outside the sandbox. All I/O below uses the resolved path.
-            let resolved = resolve_write_path(&sandbox_dir, &args.path, &args.path)?;
+            // Resolve first, then read and write the *same* resolved path. The
+            // original code did this with `resolved.absolute`; re-resolving
+            // the raw argument inside the backend would let the checked path
+            // and the written path differ.
+            let resolved = if state.backend.requires_host_directory() {
+                resolve_write_path(&sandbox_dir, &args.path, &args.path)?
+            } else {
+                ResolvedWritePath {
+                    absolute: sandbox_dir.join(&args.path),
+                    relative: PathBuf::from(&args.path),
+                }
+            };
 
-            // In Direct mode, ask the user — showing the *resolved* target.
             if !approve_direct_write(state, invocation, is_direct, &resolved).await {
                 return Ok((WRITE_DENIED.to_owned(), None));
             }
 
-            let file_path = &resolved.absolute;
-            let content = tokio::fs::read_to_string(file_path)
-                .await
-                .map_err(SandboxError::Io)?;
+            let validated = resolved.relative.to_string_lossy().into_owned();
+            let content = String::from_utf8_lossy(
+                &state.backend.read_file(&sandbox_dir, &validated).await?,
+            )
+            .into_owned();
 
             let matches: Vec<_> = content.match_indices(&args.old_str).collect();
 
@@ -1646,9 +1665,10 @@ async fn handle_edit_file<B: SandboxBackend, M: MetadataStore, C: CallbackClient
                     )));
                 }
             };
-            tokio::fs::write(file_path, &new_content)
-                .await
-                .map_err(SandboxError::Io)?;
+            state
+                .backend
+                .write_file(&sandbox_dir, &validated, new_content.as_bytes())
+                .await?;
 
             // Build a unified diff for display (use full file contents so line numbers are correct)
             let display = build_edit_diff(&args.path, &content, &new_content);
@@ -1678,51 +1698,38 @@ async fn handle_create_file<B: SandboxBackend, M: MetadataStore, C: CallbackClie
         invocation,
         None,
         |sandbox_dir| async move {
-            // Resolve symlinks / `..` / absolute paths and reject anything that
-            // lands outside the sandbox *before* create_dir_all, which would
-            // otherwise happily mkdir through a symlink or `..`. All I/O below
-            // uses the resolved path so what was checked is what is written.
-            let resolved = resolve_write_path(&sandbox_dir, &args.path, &args.path)?;
+            // Resolve symlinks / `..` / absolute paths and reject anything
+            // that lands outside the sandbox. The result is what every write
+            // below uses, so the path that is checked is the path that is
+            // written.
+            let resolved = if state.backend.requires_host_directory() {
+                resolve_write_path(&sandbox_dir, &args.path, &args.path)?
+            } else {
+                // No host directory to canonicalise; the backend's own
+                // resolver is authoritative. The relative form is the raw
+                // path in that case.
+                ResolvedWritePath {
+                    absolute: sandbox_dir.join(&args.path),
+                    relative: PathBuf::from(&args.path),
+                }
+            };
 
-            // In Direct mode, ask the user — showing the *resolved* target.
             if !approve_direct_write(state, invocation, is_direct, &resolved).await {
                 return Ok((WRITE_DENIED.to_owned(), None));
             }
 
-            let file_path = &resolved.absolute;
-
-            // Create parent directories if needed
-            if let Some(parent) = file_path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(SandboxError::Io)?;
-            }
-
-            // O_CREAT|O_EXCL: fails if the final component exists in any form,
-            // including a (possibly dangling) symlink, without following it.
-            // This replaces a racy `exists()` check, which follows symlinks
-            // and reports `false` for dangling ones.
-            let mut file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(file_path)
-                .await
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(SandboxError::Other(format!(
-                        "file already exists: {}. Use edit_file to modify existing files.",
-                        args.path
-                    )));
-                }
-                Err(e) => return Err(SandboxError::Io(e)),
-            };
-
-            use tokio::io::AsyncWriteExt as _;
-            file.write_all(args.content.as_bytes())
-                .await
-                .map_err(SandboxError::Io)?;
-            file.flush().await.map_err(SandboxError::Io)?;
+            // Atomic create, on the validated relative path: `O_CREAT|O_EXCL`
+            // for a host directory, and the backend's own atomic form where
+            // the filesystem is not one. An `exists()`-then-`write()` pair
+            // would be a TOCTOU race.
+            state
+                .backend
+                .create_file(
+                    &sandbox_dir,
+                    &resolved.relative.to_string_lossy(),
+                    args.content.as_bytes(),
+                )
+                .await?;
 
             let display = build_edit_diff(&args.path, "", &args.content);
 
@@ -1742,8 +1749,9 @@ async fn handle_grep<B: SandboxBackend, M: MetadataStore, C: CallbackClient>(
 
     let query_for_display = args.query.clone();
 
-    // Verify that ripgrep is installed before creating a sandbox.
-    if which::which("rg").is_err() {
+    // A backend that searches itself does not need `rg` on PATH. Asking first
+    // keeps the error this route produces about the real cause.
+    if state.backend.requires_ripgrep() && which::which("rg").is_err() {
         return Err(SandboxError::Other(
             "ripgrep (rg) is not installed or not found in PATH. \
              Please install it: https://github.com/BurntSushi/ripgrep#installation"
@@ -1787,18 +1795,36 @@ async fn handle_grep<B: SandboxBackend, M: MetadataStore, C: CallbackClient>(
             cmd_parts.push("--");
             cmd_parts.push(&args.query);
 
-            let rg_output = tokio::process::Command::new(cmd_parts[0])
-                .args(&cmd_parts[1..])
-                .current_dir(&sandbox_dir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| SandboxError::CommandError(format!("failed to run rg: {e}")))?;
-
-            let stdout = String::from_utf8_lossy(&rg_output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&rg_output.stderr).to_string();
-            let exit_code = rg_output.status.code().unwrap_or(-1);
+            // A backend that searches itself takes this path; one with a host
+            // directory runs `rg`, which gives context lines and glob
+            // filtering this route has always relied on.
+            let (stdout, stderr, exit_code) = if state.backend.requires_ripgrep() {
+                let rg_output = tokio::process::Command::new(cmd_parts[0])
+                    .args(&cmd_parts[1..])
+                    .current_dir(&sandbox_dir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .output()
+                    .await
+                    .map_err(|e| SandboxError::CommandError(format!("failed to run rg: {e}")))?;
+                (
+                    String::from_utf8_lossy(&rg_output.stdout).to_string(),
+                    String::from_utf8_lossy(&rg_output.stderr).to_string(),
+                    rg_output.status.code().unwrap_or(-1),
+                )
+            } else {
+                let found = state
+                    .backend
+                    .grep(
+                        &sandbox_dir,
+                        &args.query,
+                        args.include_pattern.as_deref().unwrap_or("."),
+                        None,
+                    )
+                    .await?;
+                let code = if found.is_empty() { 1 } else { 0 };
+                (found, String::new(), code)
+            };
 
             if stdout.is_empty() && exit_code == 1 {
                 let display = vec![DisplaySegment::Text(format!(

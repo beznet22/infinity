@@ -1,0 +1,100 @@
+[package]
+name = "sandbox-embedded"
+publish = false
+version = "0.2.0"
+description = "Cross-platform embedded sandbox: a jailed virtual filesystem, a pure-Rust shell dispatcher and an optional JavaScript runtime, for browser, desktop and Android."
+edition = "2024"
+repository = { workspace = true }
+license = "Apache-2.0"
+
+[features]
+default = ["js", "jq", "vcs"]
+# The JavaScript runtime (`boa_engine`). Off for browser builds: it measures
+# 1,817,416 bytes gzip, against a 279,015-byte budget headroom. The shell alone
+# is 19,928 bytes. See `docs/workspace/sandbox-dependency-verification.md`
+# in the EdApex tree for the measurement.
+js = ["dep:boa_engine", "dep:getrandom"]
+# `jq`, via the jaq 3 stack. On its own it is 593 KB gzip — more than every
+# other shell dependency combined — so a browser build that does not need `jq`
+# must be able to leave it out.
+jq = ["dep:jaq-core", "dep:jaq-std", "dep:jaq-json"]
+# A git object store: loose objects, refs and trees in the standard layout.
+# Measured at 51,728 bytes gzip on wasm with the whole pipeline reachable.
+vcs = ["dep:gix-object", "dep:gix-hash", "dep:gix-actor", "dep:flate2"]
+# Test-only: pulls `sandbox-core/native` so the parity harness can drive the
+# same RAP router `sandbox-local/tests` drives. Never enabled for a library
+# build — it brings `reqwest` and, transitively, `aws-lc-sys`, which does not
+# cross-compile to aarch64-linux-android.
+rap-harness = ["sandbox-core/native"]
+
+[dependencies]
+# `default-features = false` is mandatory: `native` pulls axum, reqwest,
+# tokio/process, which, tempfile and nix, none of which compile for
+# wasm32-unknown-unknown. Everything used here is in the portable half.
+sandbox-core = { path = "../sandbox-core", version = "^0.2.0", default-features = false }
+# `default-features = false` drops the `http` feature, whose `reqwest`
+# dependency resolves to `aws-lc-sys` and fails to build for Android.
+rap-protocol = { path = "../rap-protocol", version = "^0.2.0", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+similar = { workspace = true }
+shell-words = "1"
+# `regex-lite` rather than `regex`: 38,460 gzip against 357,520, and the shell
+# needs neither Unicode classes nor the full engine's capabilities.
+regex-lite = "0.1"
+jaq-core = { version = "3", optional = true }
+jaq-std = { version = "3", optional = true }
+jaq-json = { version = "2", optional = true }
+gix-object = { version = "0.66", optional = true }
+# `default-features = false` alone is a `compile_error!` in gix-hash: the hash
+# kind must be named explicitly.
+gix-hash = { version = "0.28", default-features = false, features = ["sha1"], optional = true }
+# Not re-exported by `gix-object`, so named here. The version must match the one
+# `gix-object` resolves or the two `Signature` types are incompatible.
+gix-actor = { version = "0.44", default-features = false, optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+
+boa_engine = { version = "0.22", default-features = false, optional = true }
+getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+cap-std = "4"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+vfs = "0.12"
+# The OPFS transport (`src/opfs.rs`). Only the transport is async; the
+# filesystem itself stays synchronous by design.
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "File",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemGetFileOptions",
+    "FileSystemSyncAccessHandle",
+    "FileSystemWritableFileStream",
+    "StorageManager",
+    "Window",
+    "Navigator",
+] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `sandbox-core/native` exposes `build_router`, so the parity harness can drive
+# the same RAP HTTP surface `sandbox-local/tests` drives. It is a dev-only
+# dependency: a library build never sees it. It would pull `reqwest` →
+# `aws-lc-sys` into an Android build, which is why the harness is dev-only and
+# `rap-protocol`'s `http` feature is now gated.
+sandbox-core = { path = "../sandbox-core", version = "^0.2.0", features = ["native"] }
+rap-client = { path = "../rap-client", version = "^0.2.0" }
+reqwest = { workspace = true }
+axum = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "sandbox-embedded-api-scenarios"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# This is a deliberately standalone package. Building the same source as a
+# Cargo example also works on desktop, but central example dev-dependencies
+# enable sandbox-core/native (and native networking) on wasm and Android.
+[workspace]
+
+[[bin]]
+name = "api_scenarios"
+path = "main.rs"
+
+[features]
+default = ["js", "jq", "vcs"]
+js = ["sandbox-embedded/js"]
+jq = ["sandbox-embedded/jq"]
+vcs = ["sandbox-embedded/vcs", "dep:gix-object"]
+
+[dependencies]
+sandbox-embedded = { path = "../..", default-features = false }
+sandbox-core = { path = "../../../sandbox-core", default-features = false }
+rap-protocol = { path = "../../../rap-protocol", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gix-object = { version = "0.66", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "=0.2.126"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"

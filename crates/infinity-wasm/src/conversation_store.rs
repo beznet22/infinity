@@ -145,7 +145,7 @@ impl IndexedDbConversationStore {
         let (reply, response) = oneshot::channel();
         self.tx
             .send(Request {
-                thread: thread.to_string(),
+                thread: thread.to_owned(),
                 op,
                 reply,
             })
@@ -175,6 +175,25 @@ async fn run_actor(db: idb::Database, mut rx: mpsc::Receiver<Request>) {
         let result = apply(&db, &request.thread, request.op).await;
         let _ = request.reply.send(result);
     }
+}
+
+/// Whether a thread record exists, without materialising it.
+///
+/// The previous implementation called `load` and ran `serde_wasm_bindgen` over
+/// the whole record — every message, every id, every summary — to answer a
+/// boolean. `thread_exists` is on the path that decides whether to create a
+/// thread, so that is not a cold call.
+async fn exists(db: &idb::Database, thread: &str) -> Result<bool, ConversationError> {
+    let tx = db
+        .transaction(&[STORE], idb::TransactionMode::ReadOnly)
+        .map_err(ConversationError::idb)?;
+    let store = tx.object_store(STORE).map_err(ConversationError::idb)?;
+    let count = store
+        .count(Some(idb::Query::Key(JsValue::from(JsString::from(thread)))))
+        .map_err(ConversationError::idb)?
+        .await
+        .map_err(ConversationError::idb)?;
+    Ok(count > 0)
 }
 
 async fn load(db: &idb::Database, thread: &str) -> Result<Option<ThreadRecord>, ConversationError> {
@@ -223,7 +242,7 @@ async fn save(
 async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, ConversationError> {
     // Reads first: mutations load, change, and save.
     match op {
-        Op::Exists => return Ok(Reply::Bool(load(db, thread).await?.is_some())),
+        Op::Exists => return Ok(Reply::Bool(exists(db, thread).await?)),
         Op::LoadHistory { start, up_to } => {
             let record = load(db, thread).await?.unwrap_or_default();
             let begin = start.unwrap_or(0).max(0) as usize;
@@ -232,11 +251,11 @@ async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, Conver
                 .unwrap_or(record.messages.len())
                 .min(record.messages.len());
             let begin = begin.min(end);
-            return Ok(Reply::History(record.messages[begin..end].to_vec()));
+            Ok(Reply::History(record.messages[begin..end].to_vec()))
         }
         Op::AncestorChain => {
             let mut chain = Vec::new();
-            let mut current = thread.to_string();
+            let mut current = thread.to_owned();
             loop {
                 let Some(record) = load(db, &current).await? else {
                     break;
@@ -248,7 +267,7 @@ async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, Conver
                 current = parent;
             }
             chain.reverse();
-            return Ok(Reply::Ancestors(chain));
+            Ok(Reply::Ancestors(chain))
         }
         Op::ParentInfo => {
             let record = load(db, thread).await?;
@@ -256,7 +275,7 @@ async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, Conver
                 (Some(parent), Some(tool_call)) => Some((parent, tool_call)),
                 _ => None,
             });
-            return Ok(Reply::ParentInfo(info));
+            Ok(Reply::ParentInfo(info))
         }
         Op::LoadSummary { up_to_order } => {
             let record = load(db, thread).await?.unwrap_or_default();
@@ -266,14 +285,14 @@ async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, Conver
                 .rev()
                 .find(|(_, order)| up_to_order.map(|limit| *order <= limit).unwrap_or(true))
                 .cloned();
-            return Ok(Reply::Summary(found));
+            Ok(Reply::Summary(found))
         }
         other => {
             let mut record = load(db, thread).await?.unwrap_or_default();
             let reply = match other {
                 Op::EnsureRoot => {
                     if record.root.is_none() {
-                        record.root = Some(thread.to_string());
+                        record.root = Some(thread.to_owned());
                         save(db, thread, &record).await?;
                     }
                     Reply::Unit
@@ -341,7 +360,7 @@ async fn apply(db: &idb::Database, thread: &str, op: Op) -> Result<Reply, Conver
 }
 
 fn key(value: &ThreadId<str>) -> String {
-    value.as_ref().to_string()
+    value.as_ref().to_owned()
 }
 
 #[async_trait]
@@ -405,7 +424,7 @@ impl ConversationStore for IndexedDbConversationStore {
             Op::Spawn {
                 new_id: new_id.clone(),
                 parent: key(parent_thread_id),
-                tool_call: spawn_tool_call_id.as_ref().to_string(),
+                tool_call: spawn_tool_call_id.as_ref().to_owned(),
                 subscription_event: is_for_subscription_event,
                 context,
             },
@@ -508,7 +527,7 @@ impl ConversationStore for IndexedDbConversationStore {
         self.request(
             &key(thread_id),
             Op::SaveSummary {
-                summary: summary.to_string(),
+                summary: summary.to_owned(),
                 up_to_order,
             },
         )

@@ -34,8 +34,8 @@ struct MockProvider;
 impl ModelProvider for MockProvider {
     async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
         Ok(vec![ModelEntry {
-            model_id: MOCK_MODEL_ID.to_string(),
-            display_name: "Mock echo".to_string(),
+            model_id: MOCK_MODEL_ID.to_owned(),
+            display_name: "Mock echo".to_owned(),
             context_window: 8_192,
             max_output_tokens: Some(512),
             supports_image_input: false,
@@ -48,7 +48,7 @@ impl ModelProvider for MockProvider {
         _request: CompletionRequest,
     ) -> Result<ModelStream, CompletionError> {
         Ok(Box::pin(futures_util::stream::iter([
-            Ok(StreamChunk::Text(MOCK_REPLY.to_string())),
+            Ok(StreamChunk::Text(MOCK_REPLY.to_owned())),
             Ok(StreamChunk::Final(FinalResponse { usage: None })),
         ])))
     }
@@ -65,6 +65,12 @@ struct OpenAiCompatibleProvider {
     api_key: String,
     model: String,
     client: reqwest::Client,
+    /// Reported to the core, which uses it to decide when to compact.
+    ///
+    /// Supplied rather than guessed: a fabricated window tells the agent it has
+    /// far more room than it does. `None` means "unknown", which the core
+    /// treats as no compaction rather than as a large window.
+    context_window: Option<u32>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -104,7 +110,10 @@ impl ModelProvider for OpenAiCompatibleProvider {
         Ok(vec![ModelEntry {
             model_id: self.model.clone(),
             display_name: self.model.clone(),
-            context_window: 131_072,
+            // 0 previously claimed 131,072 for every model. `0` is this API's
+            // "unknown", which the core treats as "do not compact" — honest,
+            // where 131,072 was an invention that made compaction never fire.
+            context_window: self.context_window.unwrap_or(0) as usize,
             max_output_tokens: Some(1_024),
             supports_image_input: false,
         }])
@@ -173,7 +182,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 Ok(parsed["choices"][0]["message"]["content"]
                     .as_str()
                     .unwrap_or_default()
-                    .to_string())
+                    .to_owned())
             }
             .await;
             let _ = tx.send(outcome).await;
@@ -182,7 +191,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let content = rx
             .recv()
             .await
-            .ok_or_else(|| CompletionError::ResponseError("request task dropped".to_string()))??;
+            .ok_or_else(|| CompletionError::ResponseError("request task dropped".to_owned()))??;
 
         Ok(Box::pin(futures_util::stream::iter([
             Ok(StreamChunk::Text(content)),
@@ -254,6 +263,7 @@ pub async fn run_openai_compatible_turn(
     api_key: String,
     model: String,
     prompt: String,
+    context_window: Option<u32>,
 ) -> Result<String, JsValue> {
     console_error_panic_hook::set_once();
     let provider = OpenAiCompatibleProvider {
@@ -261,6 +271,7 @@ pub async fn run_openai_compatible_turn(
         api_key,
         model: model.clone(),
         client: reqwest::Client::new(),
+        context_window,
     };
     let local = tokio::task::LocalSet::new();
     local

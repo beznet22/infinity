@@ -10,3 +10,7 @@
 # are untouched.
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+# Run `#[wasm_bindgen_test]` tests in a browser rather than trying to execute a
+# .wasm file directly, which fails with "Exec format error".
+#   cargo test -p infinity-wasm --target wasm32-unknown-unknown
+runner = "wasm-bindgen-test-runner"

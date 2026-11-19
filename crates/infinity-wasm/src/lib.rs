@@ -9,7 +9,7 @@
 //! | HTTP | `reqwest` on the JS stack (`web_async`/`wasmtimer` timers) |
 //! | Storage | IndexedDB (`idb`) — step 3.3 |
 //! | Sleeps | `wasmtimer` over `performance.now()` — step 3.2 |
-//! | Sandbox | a Wasm interpreter, since `exec` does not exist here |
+//! | Sandbox | `crates/sandbox-embedded`, in-process — `exec` does not exist here |
 //!
 //! Steps 3.1–3.5 are tracked in `docs/docs/WASM/PROGRESS.md`.
 
@@ -24,17 +24,26 @@ pub mod conversation_store;
 pub mod state_store;
 
 #[cfg(target_family = "wasm")]
+pub use conversation_store::IndexedDbConversationStore;
+#[cfg(target_family = "wasm")]
+pub use state_store::IndexedDbStateStore;
+
+#[cfg(target_family = "wasm")]
 pub mod browser;
 
 pub use timer::{SliceTimer, browser_timer};
 
 /// The sandbox backend this build can host.
 ///
-/// A browser cannot spawn processes, so the process executor used on Android and
-/// desktop has no counterpart. Saying so explicitly keeps host code honest: it
-/// gets a stated capability, not a silent no-op.
+/// Returns an **identifier**, not a sentence, so a caller can compare it rather
+/// than parse it. The value matches `sandbox_embedded::BACKEND_ID`: a browser
+/// cannot spawn a process, so it hosts the embedded in-process sandbox instead.
+///
+/// This replaces a string that read `"none (… Wasm interpreter planned)"`, which
+/// no caller could assert on and which was out of date the moment
+/// `crates/sandbox-embedded` existed.
 pub fn sandbox_backend() -> &'static str {
-    "none (no process spawning in a browser; Wasm interpreter planned)"
+    "embedded"
 }
 
 #[cfg(test)]
@@ -42,7 +51,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_backend_is_stated_not_implied() {
-        assert!(sandbox_backend().contains("no process spawning"));
+    fn sandbox_backend_is_an_identifier_not_a_sentence() {
+        // A capability value must be comparable. A string with spaces is a
+        // description, and the previous one could not be asserted on at all.
+        assert_eq!(sandbox_backend(), "embedded");
+        assert!(!sandbox_backend().contains(' '));
     }
 }

@@ -1,0 +1,313 @@
+//! The shell dispatcher.
+//!
+//! This is what "a shell without a process" means concretely: `shell-words`
+//! splits a command line into an argv, and [`commands`] routes `argv[0]` to a
+//! Rust function. Nothing spawns a process, so the same code runs in a browser,
+//! in a Tauri window and inside an Android `WorkManager` worker with no WebView.
+//!
+//! Unsupported programs are a **typed error**, never a silent fallback: a caller
+//! that asks for `curl` must learn that `curl` does not exist here rather than
+//! receive an empty success.
+
+mod commands;
+mod parse;
+
+pub use commands::ShellState;
+pub use parse::Redirect;
+
+use sandbox_core::error::SandboxError;
+
+use crate::fs::SandboxFs;
+
+/// The outcome of one command in a pipeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+    /// Exit status; `0` is success.
+    pub status: i32,
+}
+
+impl CommandOutput {
+    /// A successful result carrying `stdout`.
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            status: 0,
+        }
+    }
+
+    /// A failed result. `status` defaults to `1`.
+    pub fn fail(stderr: impl Into<String>) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            status: 1,
+        }
+    }
+
+    /// Whether the command exited successfully.
+    pub fn success(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// A dispatcher bound to one filesystem and one virtual working directory.
+///
+/// `cwd` is virtual (`/workspace/...`) and never touches `std::env` — a
+/// process-wide `chdir` would be shared by every concurrent session in the
+/// desktop and Android hosts, which is a cross-session data leak.
+pub struct Shell<'a> {
+    fs: &'a dyn SandboxFs,
+    cwd: String,
+}
+
+impl<'a> Shell<'a> {
+    /// Create a shell at the sandbox root.
+    pub fn new(fs: &'a dyn SandboxFs) -> Self {
+        Self {
+            fs,
+            cwd: crate::fs::SANDBOX_ROOT.to_owned(),
+        }
+    }
+
+    /// Create a shell at an explicit virtual working directory.
+    pub fn with_cwd(fs: &'a dyn SandboxFs, cwd: impl Into<String>) -> Self {
+        Self {
+            fs,
+            cwd: cwd.into(),
+        }
+    }
+
+    /// The current virtual working directory.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// The programs this shell implements, for a caller that needs to state
+    /// the boundary — a help screen, or a test asserting the docs are true.
+    pub fn supported() -> Vec<&'static str> {
+        commands::supported()
+    }
+
+    /// Run one command line, honouring `|`, `&&`, `;`, `>` and `>>`.
+    ///
+    /// Segments are tried in order and the last non-empty output wins: a
+    /// command line produces one result, not a transcript of every stage.
+    pub fn run(&mut self, line: &str) -> CommandOutput {
+        let line = line.trim();
+        if line.is_empty() {
+            return CommandOutput::ok(String::new());
+        }
+        let mut last = CommandOutput::ok(String::new());
+        for segment in parse::split_top_level(line, ';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            last = self.run_and_chain(segment);
+            if !last.success() {
+                return last;
+            }
+        }
+        last
+    }
+
+    /// Run `a && b` chains, stopping at the first failure.
+    fn run_and_chain(&mut self, segment: &str) -> CommandOutput {
+        let mut last = CommandOutput::ok(String::new());
+        for part in parse::split_top_level(segment, '&') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            last = self.run_pipeline(part);
+            if !last.success() {
+                return last;
+            }
+        }
+        last
+    }
+
+    /// Run `a | b`, feeding each stage's stdout to the next as its input.
+    fn run_pipeline(&mut self, segment: &str) -> CommandOutput {
+        let stages = parse::split_top_level(segment, '|');
+        let mut stdin = String::new();
+        let mut last = CommandOutput::ok(String::new());
+        for stage in stages {
+            let stage = stage.trim();
+            if stage.is_empty() {
+                continue;
+            }
+            last = self.run_stage(stage, &stdin);
+            if !last.success() {
+                return last;
+            }
+            stdin = last.stdout.clone();
+        }
+        last
+    }
+
+    /// Parse one stage: redirect, argv, dispatch.
+    fn run_stage(&mut self, stage: &str, stdin: &str) -> CommandOutput {
+        let (command, redirect) = parse::extract_redirect(&self.cwd, stage);
+        let argv = match shell_words::split(&command) {
+            Ok(argv) => argv,
+            Err(error) => {
+                return CommandOutput::fail(format!("cannot parse command: {error}"));
+            }
+        };
+        if argv.is_empty() {
+            return CommandOutput::ok(String::new());
+        }
+
+        let mut state = ShellState {
+            fs: self.fs,
+            cwd: self.cwd.clone(),
+        };
+        let mut output = commands::run(&mut state, &argv, stdin);
+        // `cd` mutates the working directory, so the state is read back.
+        self.cwd = state.cwd;
+
+        output = self.apply_redirect(redirect, output);
+        output
+    }
+
+    /// Send a command's output to a file, as `>` or `>>` asks.
+    fn apply_redirect(&self, redirect: Redirect, mut output: CommandOutput) -> CommandOutput {
+        // `>>` keeps what is there; `>` starts from nothing. The variant is
+        // inspected before `path` moves, so there is no partial move to borrow
+        // around.
+        let append = matches!(redirect, Redirect::Append(_));
+        if let Redirect::Truncate(path) | Redirect::Append(path) = redirect {
+            let existing = if append && self.fs.exists(&path) {
+                self.fs
+                    .read(&path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let combined = format!("{existing}{}", output.stdout);
+            if let Err(error) = self.fs.write(&path, combined.as_bytes()) {
+                return CommandOutput::fail(format!("cannot write {path}: {error}"));
+            }
+            output.stdout.clear();
+        }
+        output
+    }
+
+    /// Resolve a caller-supplied path against the working directory.
+    pub fn resolve(&self, requested: &str) -> Result<crate::fs::SandboxPath, SandboxError> {
+        crate::fs::resolve(&self.cwd, requested)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::tests_support::{at, memory};
+
+    #[test]
+    fn a_shell_program_that_does_not_exist_is_a_typed_error() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        // `git` is deliberately absent from this list: it exists now, as an
+        // in-process object store rather than a child process. These are the
+        // programs a sandbox genuinely cannot have.
+        for program in ["curl", "bash", "sh", "python", "node", "wget", "docker"] {
+            let output = shell.run(&format!("{program} --version"));
+            assert!(!output.success(), "{program} must not succeed");
+            assert!(
+                output.stderr.contains("no process spawning"),
+                "{program}: {}",
+                output.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn echo_and_redirect_write_a_file() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("echo hello > notes.txt");
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&fs.read(&at("notes.txt")).expect("read")),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn append_keeps_the_existing_content() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        shell.run("echo one > log.txt");
+        shell.run("echo two >> log.txt");
+        assert_eq!(
+            String::from_utf8_lossy(&fs.read(&at("log.txt")).expect("read")),
+            "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn a_pipeline_feeds_one_stage_into_the_next() {
+        let (fs, _dir) = memory();
+        fs.write(&at("data.txt"), b"apple\nbanana\napricot\n")
+            .expect("write");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("grep ap data.txt | head -n 1");
+        assert!(output.success(), "{}", output.stderr);
+        assert!(output.stdout.contains("apple"), "{}", output.stdout);
+        assert!(!output.stdout.contains("apricot"), "{}", output.stdout);
+    }
+
+    #[test]
+    fn cd_changes_resolution_without_touching_the_process() {
+        let (fs, _dir) = memory();
+        fs.write(&at("notes/a.txt"), b"x").expect("write");
+        let mut shell = Shell::new(fs.as_ref());
+        assert!(shell.run("cd notes").success());
+        assert_eq!(shell.cwd(), "/workspace/notes");
+        assert!(shell.run("cat a.txt").success());
+        let before = std::env::current_dir().expect("cwd");
+        assert_ne!(before.to_string_lossy(), "/workspace/notes");
+    }
+
+    #[test]
+    fn a_quoted_semicolon_does_not_split_the_command() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("echo 'a;b'");
+        assert!(output.stdout.contains("a;b"), "{}", output.stdout);
+    }
+
+    #[cfg(feature = "jq")]
+    #[test]
+    fn jq_filters_json() {
+        let (fs, _dir) = memory();
+        fs.write(&at("d.json"), br#"{"a":1,"b":2}"#).expect("write");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("cat d.json | jq .a");
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(output.stdout.trim(), "1");
+    }
+
+    /// A build without `jq` must say so rather than silently printing nothing.
+    #[cfg(not(feature = "jq"))]
+    #[test]
+    fn jq_is_a_stated_error_when_the_feature_is_off() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("echo '{}' | jq .");
+        assert!(!output.success());
+        assert!(
+            output.stderr.contains("`jq` feature is off"),
+            "{}",
+            output.stderr
+        );
+    }
+}

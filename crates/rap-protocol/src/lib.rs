@@ -269,16 +269,23 @@ pub trait CallbackClient: 'static {
 }
 
 /// Plain reqwest client for local mode (no auth needed).
+///
+/// Gated behind the `http` feature: it is the only item in this crate that
+/// needs an HTTP client, and that client is what makes the crate unbuildable
+/// for targets where `default-tls` resolves to a C dependency.
+#[cfg(feature = "http")]
 pub struct PlainCallbackClient {
     client: reqwest::Client,
 }
 
+#[cfg(feature = "http")]
 impl Default for PlainCallbackClient {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "http")]
 impl PlainCallbackClient {
     pub fn new() -> Self {
         Self {
@@ -302,7 +309,7 @@ impl PlainCallbackClient {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 #[async_trait]
 impl CallbackClient for PlainCallbackClient {
     async fn post_json(
@@ -314,7 +321,7 @@ impl CallbackClient for PlainCallbackClient {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "http", target_arch = "wasm32"))]
 #[async_trait(?Send)]
 impl CallbackClient for PlainCallbackClient {
     async fn post_json(

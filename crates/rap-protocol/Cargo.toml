@@ -8,11 +8,19 @@ edition = "2024"
 repository = { workspace = true }
 license = "Apache-2.0"
 
+[features]
+default = ["http"]
+# `PlainCallbackClient`, the one thing here that needs an HTTP client. Disable
+# it for targets whose TLS stack cannot be built — notably `aarch64-linux-android`,
+# where `default-tls` pulls `aws-lc-sys` and its build script fails. A consumer
+# that omits this supplies its own `CallbackClient`.
+http = ["dep:reqwest"]
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 tracing = { workspace = true }
 futures-util = { workspace = true }
 strkind = { workspace = true }

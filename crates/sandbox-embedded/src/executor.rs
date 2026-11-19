@@ -1,0 +1,279 @@
+//! The `SandboxExecutor` implementation.
+//!
+//! This is the trait `infinity-host`'s `HostCtx` is parameterised over, and the
+//! one the fork's Android archetype demonstrates with
+//! `ProcessSandboxExecutor`. The point of implementing it here is that a host
+//! can swap the process executor for this one and keep every call site.
+//!
+//! The trait's `Send + Sync` bounds are cfg-split by `sandbox-core`: native gets
+//! them, wasm does not (its futures are `!Send`). The `cfg_attr` on the
+//! `async_trait` attribute is what satisfies both.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use sandbox_core::error::SandboxError;
+use sandbox_core::executor::{ExecOutput, ExecRequest, SandboxExecutor};
+
+use crate::dispatch::Shell;
+use crate::fs::{SandboxFs, resolve};
+
+/// A sandbox executor backed by the embedded shell.
+pub struct EmbeddedExecutor {
+    fs: Arc<dyn SandboxFs>,
+    cwd: String,
+}
+
+impl EmbeddedExecutor {
+    /// Create an executor over a filesystem, rooted at its sandbox root.
+    pub fn new(fs: Arc<dyn SandboxFs>) -> Self {
+        Self {
+            fs,
+            cwd: crate::fs::SANDBOX_ROOT.to_owned(),
+        }
+    }
+
+    /// Run a command line in a fresh shell.
+    pub fn shell(&self) -> Shell<'_> {
+        Shell::with_cwd(self.fs.as_ref(), self.cwd.clone())
+    }
+
+    /// The filesystem this executor operates on.
+    pub fn fs(&self) -> &Arc<dyn SandboxFs> {
+        &self.fs
+    }
+
+    /// Read a file as display segments, so a host can attach them to a tool
+    /// result.
+    ///
+    /// `DisplaySegment::{Image, Diff}` are what a person sees; a tool that
+    /// returns only `Text` is a tool that renders a diff as flat text. This is
+    /// the producer half of that path — the host calls it when it builds its
+    /// `ToolOutput`, and a renderer on the other side is what makes it visible.
+    pub fn read_segments(
+        &self,
+        path: &str,
+    ) -> Result<Vec<rap_protocol::DisplaySegment>, SandboxError> {
+        let resolved = resolve(&self.cwd, path)?;
+        crate::segments::render_file(self.fs.as_ref(), &resolved)
+    }
+
+    /// The diff a file write would produce, or `None` when nothing changed.
+    ///
+    /// This is the edit path: read before, write, and hand the caller a
+    /// `DisplaySegment::Diff` rather than making it construct one.
+    pub fn write_segments(
+        &self,
+        path: &str,
+        contents: &[u8],
+    ) -> Result<Vec<rap_protocol::DisplaySegment>, SandboxError> {
+        let resolved = resolve(&self.cwd, path)?;
+        let before = self.fs.read(&resolved).unwrap_or_default();
+        let before = String::from_utf8_lossy(&before).into_owned();
+        self.fs.write(&resolved, contents)?;
+        let after = String::from_utf8_lossy(contents).into_owned();
+
+        Ok(
+            match crate::segments::diff(&resolved.as_virtual(), &before, &after) {
+                Some(segment) => vec![segment],
+                None => vec![rap_protocol::DisplaySegment::Text("No change.".to_owned())],
+            },
+        )
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl SandboxExecutor for EmbeddedExecutor {
+    async fn run(&self, request: ExecRequest) -> Result<ExecOutput, SandboxError> {
+        if request.argv.is_empty() {
+            return Err(SandboxError::CommandError(
+                "empty argv: no program to run".to_owned(),
+            ));
+        }
+
+        // `ExecRequest::argv` is already split ("no shell wrapping"), so the
+        // line is rebuilt with POSIX quoting to survive `shell-words` parsing
+        // unchanged.
+        let line = request
+            .argv
+            .iter()
+            .map(|word| shell_words::quote(word).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let start = request.cwd.as_deref().map_or_else(
+            || Ok(self.cwd.clone()),
+            |dir| resolve(&self.cwd, dir).map(|path| path.as_virtual()),
+        )?;
+
+        let mut shell = Shell::with_cwd(self.fs.as_ref(), start);
+        let mut output = shell.run(&line);
+
+        // `ExecRequest::stdin` has no pipeline to feed here: the dispatcher
+        // reads files, not a stream. Feeding it would mean inventing a
+        // per-command stdin contract the shell does not have, so a caller that
+        // supplies stdin gets a stated error rather than silence.
+        if request.stdin.is_some() {
+            return Err(SandboxError::CommandError(
+                "the embedded sandbox has no stdin stream; pass a file instead".to_owned(),
+            ));
+        }
+
+        if !request.env.is_empty() {
+            output = crate::dispatch::CommandOutput::fail(
+                "the embedded sandbox has no environment variables".to_owned(),
+            );
+        }
+
+        Ok(ExecOutput {
+            status: output.status,
+            stdout: output.stdout.into_bytes(),
+            stderr: output.stderr.into_bytes(),
+        })
+    }
+
+    async fn read_file(&self, path: &str) -> Result<Vec<u8>, SandboxError> {
+        let resolved = resolve(&self.cwd, path)?;
+        self.fs.read(&resolved)
+    }
+
+    async fn write_file(&self, path: &str, contents: &[u8]) -> Result<(), SandboxError> {
+        let resolved = resolve(&self.cwd, path)?;
+        self.fs.write(&resolved, contents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::tests_support::memory;
+
+    /// The `TempDir` must outlive the executor: dropping it removes the directory
+    /// the sandbox is rooted in.
+    fn executor() -> (EmbeddedExecutor, Option<tempfile::TempDir>) {
+        let (fs, dir) = memory();
+        (EmbeddedExecutor::new(Arc::from(fs)), dir)
+    }
+
+    #[tokio::test]
+    async fn runs_a_command_through_the_trait() {
+        let (executor, _dir) = executor();
+        let output = executor
+            .run(ExecRequest::new(["echo", "hello", "world"]))
+            .await
+            .expect("run");
+        assert!(output.success());
+        assert_eq!(output.stdout_text().trim(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn an_argv_word_with_spaces_survives_the_round_trip() {
+        let (executor, _dir) = executor();
+        let output = executor
+            .run(ExecRequest::new(["echo", "two words"]))
+            .await
+            .expect("run");
+        assert_eq!(output.stdout_text().trim(), "two words");
+    }
+
+    #[tokio::test]
+    async fn writes_and_reads_through_the_trait() {
+        let (executor, _dir) = executor();
+        executor
+            .write_file("a/b.txt", b"payload")
+            .await
+            .expect("write");
+        assert_eq!(
+            executor.read_file("a/b.txt").await.expect("read"),
+            b"payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_program_is_a_non_zero_status() {
+        let (executor, _dir) = executor();
+        let output = executor
+            .run(ExecRequest::new(["curl", "https://example.com"]))
+            .await
+            .expect("the call completes");
+        assert!(!output.success());
+        assert!(output.stderr_text().contains("no process spawning"));
+    }
+
+    #[tokio::test]
+    async fn stdin_is_refused_rather_than_silently_ignored() {
+        let (executor, _dir) = executor();
+        let error = executor
+            .run(ExecRequest::new(["cat"]).with_stdin("input"))
+            .await;
+        assert!(error.is_err(), "stdin must not be silently dropped");
+    }
+
+    #[tokio::test]
+    async fn a_path_outside_the_sandbox_is_an_error() {
+        let (executor, _dir) = executor();
+        assert!(executor.read_file("../../etc/passwd").await.is_err());
+    }
+
+    #[test]
+    fn reading_a_file_yields_a_text_segment() {
+        let (executor, _dir) = executor();
+        executor
+            .fs()
+            .write(&crate::fs::tests_support::at("a.md"), b"# hi")
+            .ok();
+        let segments = executor.read_segments("a.md").expect("segments");
+        assert!(
+            matches!(&segments[0], rap_protocol::DisplaySegment::Text(t) if t == "# hi"),
+            "{segments:?}"
+        );
+    }
+
+    #[test]
+    fn reading_an_image_yields_an_image_segment_not_text() {
+        let (executor, _dir) = executor();
+        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0];
+        executor
+            .fs()
+            .write(&crate::fs::tests_support::at("mislabeled.txt"), &png)
+            .ok();
+        let segments = executor.read_segments("mislabeled.txt").expect("segments");
+        match &segments[0] {
+            rap_protocol::DisplaySegment::Image(image) => {
+                assert_eq!(image.media_type, "image/png");
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writing_a_file_yields_a_diff_segment() {
+        let (executor, _dir) = executor();
+        let segments = executor
+            .write_segments("notes.md", b"one\nTWO\n")
+            .expect("segments");
+        match &segments[0] {
+            rap_protocol::DisplaySegment::Diff(content) => {
+                assert!(content.patch.contains("+TWO"), "{}", content.patch);
+            }
+            other => panic!("expected Diff, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writing_identical_content_produces_no_diff() {
+        let (executor, _dir) = executor();
+        executor
+            .fs()
+            .write(&crate::fs::tests_support::at("same.md"), b"unchanged\n")
+            .ok();
+        let segments = executor
+            .write_segments("same.md", b"unchanged\n")
+            .expect("segments");
+        assert!(
+            matches!(&segments[0], rap_protocol::DisplaySegment::Text(t) if t.contains("No change")),
+            "{segments:?}"
+        );
+    }
+}

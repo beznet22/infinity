@@ -114,7 +114,7 @@ impl IndexedDbStateStore {
         let (reply, response) = oneshot::channel();
         self.tx
             .send(Request {
-                thread: thread.to_string(),
+                thread: thread.to_owned(),
                 op,
                 reply,
             })
@@ -315,7 +315,7 @@ impl StateStore for IndexedDbStateStore {
     ) -> Result<(), Self::Error> {
         self.request(
             thread_id.as_ref(),
-            Op::AddSubscription(tool_call_id.as_ref().to_string()),
+            Op::AddSubscription(tool_call_id.as_ref().to_owned()),
         )
         .await
         .map(|_| ())
@@ -328,7 +328,7 @@ impl StateStore for IndexedDbStateStore {
     ) -> Result<(), Self::Error> {
         self.request(
             thread_id.as_ref(),
-            Op::RemoveSubscription(tool_call_id.as_ref().to_string()),
+            Op::RemoveSubscription(tool_call_id.as_ref().to_owned()),
         )
         .await
         .map(|_| ())
@@ -351,7 +351,7 @@ impl StateStore for IndexedDbStateStore {
     ) -> Result<(), Self::Error> {
         self.request(
             thread_id.as_ref(),
-            Op::RemoveChoice(choice_id.as_ref().to_string()),
+            Op::RemoveChoice(choice_id.as_ref().to_owned()),
         )
         .await
         .map(|_| ())

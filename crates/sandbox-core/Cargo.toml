@@ -15,6 +15,7 @@ default = ["native"]
 # builds consume this crate with `default-features = false`; everything left
 # (types, traits, metadata, error) is portable.
 native = [
+    "rap-protocol/http",
     "dep:axum",
     "dep:base64",
     "dep:reqwest",
@@ -26,7 +27,7 @@ native = [
 ]
 
 [dependencies]
-rap-protocol = { path = "../rap-protocol", version = "^0.2.0" }
+rap-protocol = { path = "../rap-protocol", version = "^0.2.0", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
