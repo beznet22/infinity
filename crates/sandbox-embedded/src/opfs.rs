@@ -51,6 +51,8 @@ const BLOB_DIRECTORY: &str = "blobs";
 #[cfg(target_family = "wasm")]
 const MANIFEST_FILE: &str = "manifest-v1.json";
 #[cfg(target_family = "wasm")]
+const MANIFEST_BACKUP_FILE: &str = "manifest-v1.backup.json";
+#[cfg(target_family = "wasm")]
 const STREAM_FILE: &str = "stream-v2.bin";
 
 #[cfg(target_family = "wasm")]
@@ -92,6 +94,17 @@ pub struct IncrementalCommit {
     pub deleted_files: usize,
 }
 
+/// The origin's current storage budget and persistence state.
+///
+/// Browser estimates are approximate: the quota is a ceiling for the whole
+/// origin, not this workspace, and usage includes sibling browser storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageHealth {
+    pub usage: u64,
+    pub quota: u64,
+    pub persisted: Option<bool>,
+}
+
 #[cfg(target_family = "wasm")]
 fn validate_workspace_id(workspace: &str) -> Result<(), SandboxError> {
     if workspace.is_empty()
@@ -113,6 +126,58 @@ fn validate_workspace_id(workspace: &str) -> Result<(), SandboxError> {
 #[cfg(target_family = "wasm")]
 pub async fn read() -> Result<Option<Snapshot>, SandboxError> {
     read_with_limits(SnapshotLimits::default()).await
+}
+
+/// Read the origin's approximate usage/quota and persistence state.
+#[cfg(target_family = "wasm")]
+pub async fn storage_health() -> Result<StorageHealth, SandboxError> {
+    let storage = storage_manager()?;
+    let estimate = wasm_bindgen_futures::JsFuture::from(
+        storage
+            .estimate()
+            .map_err(|error| transport("estimate storage", error))?,
+    )
+    .await
+    .map_err(|error| transport("estimate storage", error))?;
+    let usage = js_sys::Reflect::get(&estimate, &wasm_bindgen::JsValue::from_str("usage"))
+        .map_err(|error| transport("read storage usage", error))?
+        .as_f64()
+        .ok_or_else(|| SandboxError::Other("opfs: storage usage is unavailable".to_owned()))?;
+    let quota = js_sys::Reflect::get(&estimate, &wasm_bindgen::JsValue::from_str("quota"))
+        .map_err(|error| transport("read storage quota", error))?
+        .as_f64()
+        .ok_or_else(|| SandboxError::Other("opfs: storage quota is unavailable".to_owned()))?;
+    let persisted = optional_persisted(&storage).await?;
+    Ok(StorageHealth {
+        usage: usage.max(0.0) as u64,
+        quota: quota.max(0.0) as u64,
+        persisted,
+    })
+}
+
+/// Ask the browser for best-effort persistent storage.
+///
+/// Chromium and Firefox expose this from a Window; worker support varies, so
+/// callers receive a typed error instead of a guessed result when unavailable.
+#[cfg(target_family = "wasm")]
+pub async fn request_persistence() -> Result<bool, SandboxError> {
+    let storage = storage_manager()?;
+    let persist = js_sys::Reflect::get(&storage, &wasm_bindgen::JsValue::from_str("persist"))
+        .map_err(|error| transport("resolve storage persistence", error))?;
+    let persist: js_sys::Function = persist.dyn_into().map_err(|_| {
+        SandboxError::Other("opfs: persistent storage is unavailable in this context".to_owned())
+    })?;
+    let result = wasm_bindgen_futures::JsFuture::from(
+        persist
+            .call0(&storage)
+            .map_err(|error| transport("request persistent storage", error))?
+            .unchecked_into::<js_sys::Promise>(),
+    )
+    .await
+    .map_err(|error| transport("request persistent storage", error))?;
+    result.as_bool().ok_or_else(|| {
+        SandboxError::Other("opfs: persistence request returned no decision".to_owned())
+    })
 }
 
 /// Read and decode in bounded slices.
@@ -270,11 +335,12 @@ pub async fn write_incremental_workspace(
     let previous = load_manifest_with_limits(workspace, SnapshotLimits::default())
         .await?
         .unwrap_or_default();
-    let old_blobs: BTreeSet<String> = previous
+    let previous_blobs: BTreeSet<String> = previous
         .files
         .iter()
         .map(|entry| entry.blob.clone())
         .collect();
+    let previous_backup = load_backup_manifest(workspace).await?.unwrap_or_default();
     let mut old_files: BTreeMap<String, ManifestFile> = previous
         .files
         .into_iter()
@@ -297,6 +363,7 @@ pub async fn write_incremental_workspace(
     let mut files = Vec::with_capacity(metadata.files.len());
     let mut written_files = 0;
     let mut reused_files = 0;
+    let mut new_blobs = Vec::new();
     let mut total = 0u64;
     for file in metadata.files {
         validate_path(&file.path, limits)?;
@@ -323,7 +390,10 @@ pub async fn write_incremental_workspace(
             reused_files += 1;
             continue;
         }
-        let entry = persist_file(fs, &blobs, file, limits).await?;
+        let (entry, wrote_blob) = persist_file(fs, &blobs, &file, limits).await?;
+        if wrote_blob {
+            new_blobs.push(entry.blob.clone());
+        }
         files.push(entry);
         written_files += 1;
     }
@@ -345,16 +415,42 @@ pub async fn write_incremental_workspace(
     };
     let encoded = serde_json::to_vec(&manifest)
         .map_err(|error| SandboxError::Other(format!("opfs: cannot encode manifest: {error}")))?;
-    write_named_file(&root, MANIFEST_FILE, &encoded).await?;
+    let mut commit_error = None;
+    if let Some(current) = read_named_file(&root, MANIFEST_FILE).await? {
+        if let Err(error) = write_named_file(&root, MANIFEST_BACKUP_FILE, &current).await {
+            commit_error = Some(error);
+        }
+    }
+    if commit_error.is_none()
+        && let Err(error) = write_named_file(&root, MANIFEST_FILE, &encoded).await
+    {
+        commit_error = Some(error);
+    }
+    if let Some(error) = commit_error {
+        let mut cleanup_failures = Vec::new();
+        for blob in &new_blobs {
+            if let Err(cleanup) = remove_named_file(&blobs, blob).await {
+                cleanup_failures.push(cleanup.to_string());
+            }
+        }
+        if cleanup_failures.is_empty() {
+            return Err(error);
+        }
+        return Err(SandboxError::Other(format!(
+            "{error}; commit cleanup also failed: {}",
+            cleanup_failures.join("; ")
+        )));
+    }
 
-    let referenced: BTreeSet<&str> = manifest
+    let mut retained: BTreeSet<&str> = manifest
         .files
         .iter()
         .map(|entry| entry.blob.as_str())
         .collect();
-    for stale in old_blobs {
-        if !referenced.contains(stale.as_str()) {
-            remove_named_file(&blobs, &stale).await?;
+    retained.extend(previous_blobs.iter().map(String::as_str));
+    for stale in previous_backup.files {
+        if !retained.contains(stale.blob.as_str()) {
+            remove_named_file(&blobs, &stale.blob).await?;
         }
     }
     fs.mark_clean()?;
@@ -370,9 +466,9 @@ pub async fn write_incremental_workspace(
 async fn persist_file(
     fs: &MemoryFs,
     blobs: &web_sys::FileSystemDirectoryHandle,
-    file: MemoryFileMeta,
+    file: &MemoryFileMeta,
     limits: SnapshotLimits,
-) -> Result<ManifestFile, SandboxError> {
+) -> Result<(ManifestFile, bool), SandboxError> {
     let path = resolve(SANDBOX_ROOT, &file.path)?;
     let bytes = fs.read(&path)?;
     if bytes.len() as u64 != file.size {
@@ -383,19 +479,42 @@ async fn persist_file(
     }
     let checksum = crc32fast::hash(&bytes);
     let blob = format!("{checksum:08x}-{:016x}", file.size);
-    write_named_file(blobs, &blob, &bytes).await?;
+    if let Some(existing) = read_named_file(blobs, &blob).await? {
+        if existing.len() as u64 == file.size && crc32fast::hash(&existing) == checksum {
+            return Ok((
+                ManifestFile {
+                    path: file.path.clone(),
+                    size: file.size,
+                    checksum,
+                    blob,
+                },
+                false,
+            ));
+        }
+    }
+    if let Err(error) = write_named_file(blobs, &blob, &bytes).await {
+        return match remove_named_file(blobs, &blob).await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(SandboxError::Other(format!(
+                "{error}; partial blob cleanup failed: {cleanup}"
+            ))),
+        };
+    }
     if file.size > limits.max_file_bytes {
         return Err(SandboxError::Other(format!(
             "snapshot: {} exceeds file size limit {}",
             file.path, limits.max_file_bytes
         )));
     }
-    Ok(ManifestFile {
-        path: file.path,
-        size: file.size,
-        checksum,
-        blob,
-    })
+    Ok((
+        ManifestFile {
+            path: file.path.clone(),
+            size: file.size,
+            checksum,
+            blob,
+        },
+        true,
+    ))
 }
 
 #[cfg(target_family = "wasm")]
@@ -499,9 +618,46 @@ async fn load_manifest_with_limits(
     let Some(root) = workspace_root(workspace, false).await? else {
         return Ok(None);
     };
-    let Some(bytes) = read_named_file(&root, MANIFEST_FILE).await? else {
+    let main = read_named_file(&root, MANIFEST_FILE).await?;
+    let backup = read_named_file(&root, MANIFEST_BACKUP_FILE).await?;
+    let Some(bytes) = main.as_ref().or(backup.as_ref()) else {
         return Ok(None);
     };
+    match decode_manifest(bytes, limits) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(main_error) => {
+            let Some(backup) = backup
+                .as_ref()
+                .filter(|backup| Some(*backup) != main.as_ref())
+            else {
+                return Err(main_error);
+            };
+            decode_manifest(backup, limits)
+                .map(Some)
+                .map_err(|backup_error| {
+                    SandboxError::Other(format!(
+                        "{main_error}; backup manifest also failed: {backup_error}"
+                    ))
+                })
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn load_backup_manifest(workspace: &str) -> Result<Option<Manifest>, SandboxError> {
+    let Some(root) = workspace_root(workspace, false).await? else {
+        return Ok(None);
+    };
+    let Some(bytes) = read_named_file(&root, MANIFEST_BACKUP_FILE).await? else {
+        return Ok(None);
+    };
+    // The backup is disposable recovery state. A corrupt backup is replaced by
+    // this commit; only failures to read it are errors.
+    Ok(decode_manifest(&bytes, SnapshotLimits::default()).ok())
+}
+
+#[cfg(target_family = "wasm")]
+fn decode_manifest(bytes: &[u8], limits: SnapshotLimits) -> Result<Manifest, SandboxError> {
     let manifest_bound = limits
         .max_entries
         .checked_mul(limits.max_path_bytes.saturating_add(128))
@@ -511,9 +667,8 @@ async fn load_manifest_with_limits(
             "snapshot: manifest exceeds its configured bound".to_owned(),
         ));
     }
-    let manifest: Manifest = serde_json::from_slice(&bytes)
-        .map_err(|error| SandboxError::Other(format!("snapshot: corrupt manifest: {error}")))?;
-    Ok(Some(manifest))
+    serde_json::from_slice(bytes)
+        .map_err(|error| SandboxError::Other(format!("snapshot: corrupt manifest: {error}")))
 }
 
 #[cfg(target_family = "wasm")]
@@ -709,6 +864,7 @@ pub async fn clear_workspace(workspace: &str) -> Result<(), SandboxError> {
     if workspace == DEFAULT_WORKSPACE {
         if let Some(root) = v2_root(false).await? {
             remove_named_file(&root, MANIFEST_FILE).await?;
+            remove_named_file(&root, MANIFEST_BACKUP_FILE).await?;
             remove_named_file(&root, STREAM_FILE).await?;
             remove_directory(&root, BLOB_DIRECTORY).await?;
         }
@@ -854,15 +1010,45 @@ where
 }
 
 #[cfg(target_family = "wasm")]
-async fn directory() -> Result<Option<web_sys::FileSystemDirectoryHandle>, SandboxError> {
-    let storage = match js_sys::global().dyn_into::<web_sys::Window>() {
-        Ok(window) => window.navigator().storage(),
-        Err(global) => global
-            .dyn_into::<web_sys::WorkerGlobalScope>()
-            .map_err(|error| transport("resolve worker scope", error.into()))?
-            .navigator()
-            .storage(),
+fn storage_manager() -> Result<web_sys::StorageManager, SandboxError> {
+    let global = js_sys::global();
+    let navigator = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("navigator"))
+        .map_err(|error| transport("resolve navigator", error))?;
+    let storage = js_sys::Reflect::get(&navigator, &wasm_bindgen::JsValue::from_str("storage"))
+        .map_err(|error| transport("resolve storage manager", error))?;
+    if !storage.is_object() {
+        return Err(SandboxError::Other(
+            "opfs: StorageManager is unavailable in this context".to_owned(),
+        ));
+    }
+    storage
+        .dyn_into::<web_sys::StorageManager>()
+        .map_err(|error| transport("cast storage manager", error))
+}
+
+#[cfg(target_family = "wasm")]
+async fn optional_persisted(
+    storage: &web_sys::StorageManager,
+) -> Result<Option<bool>, SandboxError> {
+    let persisted = js_sys::Reflect::get(storage, &wasm_bindgen::JsValue::from_str("persisted"))
+        .map_err(|error| transport("resolve storage persistence state", error))?;
+    let Ok(persisted) = persisted.dyn_into::<js_sys::Function>() else {
+        return Ok(None);
     };
+    let result = wasm_bindgen_futures::JsFuture::from(
+        persisted
+            .call0(storage)
+            .map_err(|error| transport("read persistent storage state", error))?
+            .unchecked_into::<js_sys::Promise>(),
+    )
+    .await
+    .map_err(|error| transport("read persistent storage state", error))?;
+    Ok(result.as_bool())
+}
+
+#[cfg(target_family = "wasm")]
+async fn directory() -> Result<Option<web_sys::FileSystemDirectoryHandle>, SandboxError> {
+    let storage = storage_manager()?;
     let get_directory =
         js_sys::Reflect::get(&storage, &wasm_bindgen::JsValue::from_str("getDirectory"))
             .map_err(|error| transport("resolve getDirectory", error))?;
@@ -909,12 +1095,22 @@ fn is_not_found(error: &wasm_bindgen::JsValue) -> bool {
 
 #[cfg(target_family = "wasm")]
 fn transport(step: &str, error: wasm_bindgen::JsValue) -> SandboxError {
-    let message = error
-        .dyn_ref::<web_sys::DomException>()
+    let exception = error.dyn_ref::<web_sys::DomException>();
+    let message = exception
         .map(|exception| format!("{}: {}", exception.name(), exception.message()))
         .or_else(|| error.as_string())
         .unwrap_or_else(|| format!("{error:?}"));
-    SandboxError::Other(format!("opfs: {step} failed: {message}"))
+    let message = format!("opfs: {step} failed: {message}");
+    if exception.is_some_and(|exception| {
+        matches!(
+            exception.name().as_str(),
+            "QuotaExceededError" | "NS_ERROR_DOM_QUOTA_REACHED"
+        )
+    }) {
+        SandboxError::StorageQuota(message)
+    } else {
+        SandboxError::Other(message)
+    }
 }
 
 /// Native targets persist through the filesystem itself, so OPFS is absent by
@@ -928,6 +1124,30 @@ fn transport(step: &str, error: wasm_bindgen::JsValue) -> SandboxError {
 pub async fn read() -> Result<Option<Snapshot>, SandboxError> {
     Err(SandboxError::Other(
         "opfs: not available on this target; native hosts use the filesystem".to_owned(),
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::unused_async,
+    reason = "mirrors the wasm signature so a caller has one shape on every target"
+)]
+pub async fn storage_health() -> Result<StorageHealth, SandboxError> {
+    Err(SandboxError::Other(
+        "opfs: storage health is not available on this target; native hosts use the filesystem"
+            .to_owned(),
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::unused_async,
+    reason = "mirrors the wasm signature so a caller has one shape on every target"
+)]
+pub async fn request_persistence() -> Result<bool, SandboxError> {
+    Err(SandboxError::Other(
+        "opfs: persistent storage requests are not available on this target; native hosts use the filesystem"
+            .to_owned(),
     ))
 }
 

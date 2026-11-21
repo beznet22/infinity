@@ -13,16 +13,37 @@ use sandbox_embedded::{
 use std::path::Path;
 use std::sync::Arc;
 
-const BASE_SCENARIOS: usize = 11;
+const BASE_SCENARIOS: usize = 10;
 
 pub fn expected_for_phase(phase: &str) -> usize {
+    expected(phase, true)
+}
+
+#[cfg(target_family = "wasm")]
+pub fn expected_core_for_phase(phase: &str) -> usize {
+    expected(phase, false)
+}
+
+fn expected(phase: &str, include_opfs: bool) -> usize {
     if phase == "verify" {
         return 1;
     }
-    BASE_SCENARIOS + usize::from(cfg!(feature = "js")) + usize::from(cfg!(feature = "vcs"))
+    BASE_SCENARIOS
+        + usize::from(include_opfs)
+        + usize::from(cfg!(feature = "js"))
+        + usize::from(cfg!(feature = "vcs"))
 }
 
 pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
+    run_with_options(fs, phase, true).await
+}
+
+#[cfg(target_family = "wasm")]
+pub async fn run_core(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
+    run_with_options(fs, phase, false).await
+}
+
+async fn run_with_options(fs: Arc<dyn SandboxFs>, phase: &str, include_opfs: bool) -> Report {
     let mut report = Report::new(phase);
     if phase == "verify" {
         #[cfg(not(target_family = "wasm"))]
@@ -64,10 +85,15 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
             sandbox_embedded::has_code_runtime() == cfg!(feature = "js"),
             "code-runtime capability does not follow the js feature",
         )?;
+        require(
+            sandbox_embedded::CODE_RUNTIME_ISOLATION == "cooperative-trusted-code",
+            "code-runtime isolation contract changed without updating the capability",
+        )?;
         Ok(format!(
-            "backend={} has_code_runtime={} supported_commands={}",
+            "backend={} has_code_runtime={} isolation={} supported_commands={}",
             sandbox_embedded::BACKEND_ID,
             sandbox_embedded::has_code_runtime(),
+            sandbox_embedded::CODE_RUNTIME_ISOLATION,
             Shell::supported().len()
         ))
     });
@@ -201,35 +227,40 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
         ))
     });
 
-    #[cfg(not(target_family = "wasm"))]
-    report
-        .check_async("opfs_contract", async {
-            require(
-                sandbox_embedded::opfs::SNAPSHOT_FILE == "sandbox-v1.snap",
-                "snapshot filename",
-            )?;
-            require(
-                sandbox_embedded::opfs::read().await.is_err(),
-                "native OPFS read unexpectedly succeeded",
-            )?;
-            require(
-                sandbox_embedded::opfs::write(&Snapshot::default())
-                    .await
-                    .is_err(),
-                "native OPFS write unexpectedly succeeded",
-            )?;
-            require(
-                sandbox_embedded::opfs::clear().await.is_err(),
-                "native OPFS clear unexpectedly succeeded",
-            )?;
-            Ok("native read/write/clear all return explicit unsupported-target errors".to_owned())
-        })
-        .await;
+    if include_opfs {
+        #[cfg(not(target_family = "wasm"))]
+        report
+            .check_async("opfs_contract", async {
+                require(
+                    sandbox_embedded::opfs::SNAPSHOT_FILE == "sandbox-v1.snap",
+                    "snapshot filename",
+                )?;
+                require(
+                    sandbox_embedded::opfs::read().await.is_err(),
+                    "native OPFS read unexpectedly succeeded",
+                )?;
+                require(
+                    sandbox_embedded::opfs::write(&Snapshot::default())
+                        .await
+                        .is_err(),
+                    "native OPFS write unexpectedly succeeded",
+                )?;
+                require(
+                    sandbox_embedded::opfs::clear().await.is_err(),
+                    "native OPFS clear unexpectedly succeeded",
+                )?;
+                Ok(
+                    "native read/write/clear all return explicit unsupported-target errors"
+                        .to_owned(),
+                )
+            })
+            .await;
 
-    #[cfg(target_family = "wasm")]
-    report
-        .check_async("opfs_contract", wasm_opfs_contract(Arc::clone(&fs)))
-        .await;
+        #[cfg(target_family = "wasm")]
+        report
+            .check_async("opfs_contract", wasm_opfs_contract(Arc::clone(&fs)))
+            .await;
+    }
 
     report.check("segments_contract", || {
         use sandbox_embedded::segments::{ImageKind, base64, diff, read_segments, render_file};
@@ -680,8 +711,15 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
         sandbox_embedded::opfs::read_with_limits(limits)
             .await
             .map_err(error)?
-            == Some(expected_first),
+            == Some(expected_first.clone()),
         "first incremental snapshot differs",
+    )?;
+    let health = sandbox_embedded::opfs::storage_health()
+        .await
+        .map_err(error)?;
+    require(
+        health.quota > 0 && health.usage > 0,
+        format!("storage health was not populated: {health:?}"),
     )?;
 
     incremental
@@ -714,6 +752,15 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
     require(
         incremental.dirty_state().map_err(error)?.files.is_empty(),
         "successful incremental commit left dirty files",
+    )?;
+    corrupt_default_manifest().await?;
+    let recovered = sandbox_embedded::opfs::read_with_limits(limits)
+        .await
+        .map_err(error)?
+        .ok_or_else(|| "corrupt manifest lost the previous generation".to_owned())?;
+    require(
+        recovered == expected_first,
+        "corrupt manifest did not fall back to the previous generation",
     )?;
     sandbox_embedded::opfs::clear().await.map_err(error)?;
     require(
@@ -792,6 +839,23 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
         first.generation,
         second.generation
     ))
+}
+
+#[cfg(target_family = "wasm")]
+async fn corrupt_default_manifest() -> Result<(), String> {
+    let source = r#"(async () => {
+        const root = await navigator.storage.getDirectory();
+        const v2 = await root.getDirectoryHandle("sandbox-v2");
+        const manifest = await v2.getFileHandle("manifest-v1.json");
+        const writable = await manifest.createWritable({ mode: "exclusive" });
+        await writable.write("{");
+        await writable.close();
+    })()"#;
+    let promise = js_sys::eval(source).map_err(|error| format!("{error:?}"))?;
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("corrupt manifest fixture: {error:?}"))
 }
 
 async fn metadata_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {

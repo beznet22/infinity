@@ -81,6 +81,93 @@ fn main() {}
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn run_api_scenarios(phase: String) -> Result<String, wasm_bindgen::JsValue> {
+    if phase == "core" {
+        let memory = sandbox_embedded::fs::MemoryFs::new();
+        let fs: Arc<dyn sandbox_embedded::SandboxFs> = Arc::new(memory);
+        let report = scenarios::run_core(fs, &phase).await;
+        report
+            .ensure_complete(scenarios::expected_core_for_phase(&phase))
+            .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
+        return serde_json::to_string(&report)
+            .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()));
+    }
+    if phase == "quota" {
+        let mut report = report::Report::new(phase);
+        report
+            .check_async("quota_failure_preserves_previous_generation", async {
+                use sandbox_embedded::fs::{MemoryFs, SANDBOX_ROOT, SandboxFs, resolve};
+                use sandbox_embedded::snapshot::SnapshotLimits;
+
+                sandbox_embedded::opfs::clear()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let memory = MemoryFs::new();
+                let baseline = resolve(SANDBOX_ROOT, "quota/baseline.txt")
+                    .map_err(|error| error.to_string())?;
+                memory
+                    .write(&baseline, b"survives quota failure")
+                    .map_err(|error| error.to_string())?;
+                sandbox_embedded::opfs::write_incremental_workspace(
+                    "quota-probe",
+                    &memory,
+                    SnapshotLimits::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                let before = sandbox_embedded::opfs::read_workspace_with_limits(
+                    "quota-probe",
+                    SnapshotLimits::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "baseline generation missing".to_owned())?;
+
+                let health = sandbox_embedded::opfs::storage_health()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                crate::report::require(health.quota > 0, "storage quota is zero")?;
+                crate::report::require(health.usage > 0, "storage usage is zero")?;
+
+                let oversized = resolve(SANDBOX_ROOT, "quota/oversized.bin")
+                    .map_err(|error| error.to_string())?;
+                memory
+                    .write(&oversized, &vec![0x5a; 4 * 1024 * 1024])
+                    .map_err(|error| error.to_string())?;
+                let error = sandbox_embedded::opfs::write_incremental_workspace(
+                    "quota-probe",
+                    &memory,
+                    SnapshotLimits::default(),
+                )
+                .await
+                .expect_err("oversized commit unexpectedly fit the quota");
+                crate::report::require(
+                    matches!(error, sandbox_core::error::SandboxError::StorageQuota(_)),
+                    format!("quota failure was not typed: {error}"),
+                )?;
+
+                let after = sandbox_embedded::opfs::read_workspace_with_limits(
+                    "quota-probe",
+                    SnapshotLimits::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "previous generation disappeared after quota failure".to_owned())?;
+                crate::report::require(
+                    after == before,
+                    "quota failure changed the readable snapshot",
+                )?;
+                sandbox_embedded::opfs::clear_workspace("quota-probe")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "oversized commit failed as StorageQuota; generation preserved with quota={} usage={}",
+                    health.quota, health.usage
+                ))
+            })
+            .await;
+        return serde_json::to_string(&report)
+            .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()));
+    }
     if phase == "opfs" {
         let mut report = report::Report::new(phase);
         report
@@ -149,6 +236,65 @@ pub async fn run_api_scenarios(phase: String) -> Result<String, wasm_bindgen::Js
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
     serde_json::to_string(&report)
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+/// Hold one workspace's Web Lock for a bounded period.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn hold_workspace_lock(
+    workspace: String,
+    milliseconds: u32,
+) -> Result<(), wasm_bindgen::JsValue> {
+    sandbox_embedded::opfs::with_workspace_lock(&workspace, async move {
+        sleep_milliseconds(milliseconds)
+            .await
+            .map_err(sandbox_core::error::SandboxError::Other)
+    })
+    .await
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+/// Acquire and immediately release one workspace's Web Lock.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn probe_workspace_lock(workspace: String) -> Result<(), wasm_bindgen::JsValue> {
+    sandbox_embedded::opfs::with_workspace_lock(&workspace, async { Ok(()) })
+        .await
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+#[cfg(target_family = "wasm")]
+async fn sleep_milliseconds(milliseconds: u32) -> Result<(), String> {
+    use wasm_bindgen::JsCast;
+
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let global = js_sys::global();
+        let set_timeout =
+            js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("setTimeout"))
+                .ok()
+                .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+        let Some(set_timeout) = set_timeout else {
+            let _ = reject.call1(
+                &wasm_bindgen::JsValue::UNDEFINED,
+                &wasm_bindgen::JsValue::from_str("setTimeout is unavailable"),
+            );
+            return;
+        };
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        });
+        if let Err(error) = set_timeout.call2(
+            &global,
+            &callback,
+            &wasm_bindgen::JsValue::from_f64(milliseconds as f64),
+        ) {
+            let _ = reject.call1(&wasm_bindgen::JsValue::UNDEFINED, &error);
+        }
+    });
+    wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("setTimeout failed: {error:?}"))
 }
 
 #[cfg(target_family = "wasm")]

@@ -3,7 +3,8 @@ const result = document.querySelector("#result");
 const stored = sessionStorage.getItem(PREPARE_KEY);
 const prepare = stored ? JSON.parse(stored) : null;
 const mode = new URLSearchParams(window.location.search).get("mode");
-const phase = mode === "opfs" ? "opfs" : (prepare ? "verify" : "prepare");
+const focused = mode === "opfs" || mode === "quota" || mode === "core";
+const phase = focused ? mode : (prepare ? "verify" : "prepare");
 const progress = [];
 const worker = new Worker(new URL("./worker.js", import.meta.url), {
   type: "module",
@@ -32,8 +33,12 @@ worker.onmessage = (event) => {
 
   worker.terminate();
   sessionStorage.removeItem(PREPARE_KEY);
-  result.textContent = JSON.stringify(mode === "opfs" ? { opfs: message } : { prepare, verify: message }, null, 2);
-  const passed = mode === "opfs" ? successful(message) : (successful(prepare) && successful(message));
+  result.textContent = JSON.stringify(
+    focused ? { [mode]: message } : { prepare, verify: message },
+    null,
+    2,
+  );
+  const passed = focused ? successful(message) : (successful(prepare) && successful(message));
   document.title = passed ? "SANDBOX_API_DONE_PASS" : "SANDBOX_API_DONE_FAIL";
 };
 

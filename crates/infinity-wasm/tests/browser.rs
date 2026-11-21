@@ -42,6 +42,10 @@ async fn the_browser_host_runs_and_persists_a_sandbox() {
             .expect("decode capabilities");
     assert_eq!(capabilities["backend"], "embedded");
     assert_eq!(capabilities["has_code_runtime"], false);
+    assert_eq!(
+        capabilities["code_runtime_isolation"],
+        "cooperative-trusted-code"
+    );
     assert!(
         capabilities["supported_commands"]
             .as_array()

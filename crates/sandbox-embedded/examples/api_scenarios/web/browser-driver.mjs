@@ -102,6 +102,13 @@ try {
   ({ sessionId: pageSession } = await call("Target.attachToTarget", { targetId: page.id, flatten: true }));
   await call("Runtime.enable", {}, pageSession);
   await call("Page.enable", {}, pageSession);
+  const quota = Number(process.env.SANDBOX_API_QUOTA_BYTES || 0);
+  if (quota > 0) {
+    await call("Storage.overrideQuotaForOrigin", {
+      origin: new URL(url).origin,
+      quotaSize: quota,
+    }, pageSession);
+  }
   await call("Page.navigate", { url }, pageSession);
 
   const deadline = Date.now() + 45_000;

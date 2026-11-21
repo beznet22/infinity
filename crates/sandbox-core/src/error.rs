@@ -15,6 +15,9 @@ pub enum SandboxError {
     #[error("metadata error: {0}")]
     MetadataError(String),
 
+    #[error("storage quota exceeded: {0}")]
+    StorageQuota(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

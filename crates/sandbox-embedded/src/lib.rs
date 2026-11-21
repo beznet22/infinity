@@ -10,7 +10,7 @@
 //!
 //! | Capability | Browser | Desktop / Android / headless |
 //! |---|---|---|
-//! | Jailed filesystem | `vfs::MemoryFS`, hydrated from OPFS | `cap-std`, descriptor-isolated |
+//! | Jailed filesystem | `MemoryFs`, hydrated from OPFS | `cap-std`, descriptor-isolated |
 //! | Shell (`bash`) | yes | yes |
 //! | `execute_code` | **no** — `js` off by default here | yes, feature `js` |
 //! | Process spawning | never | never |
@@ -67,6 +67,14 @@ pub const fn has_code_runtime() -> bool {
     cfg!(feature = "js")
 }
 
+/// What safety contract the optional code runtime provides.
+///
+/// `boa_engine` supports loop, recursion, stack, source, I/O and output
+/// budgets, but not a per-context heap quota or forced cancellation. Hosts
+/// must not describe `execute_code` as safe for hostile code; a hard boundary
+/// requires a separately supervised runtime.
+pub const CODE_RUNTIME_ISOLATION: &str = "cooperative-trusted-code";
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -83,5 +91,10 @@ mod tests {
         // The assertion is the relationship, not the value: this test must
         // pass in both a `js` and a `--no-default-features` build.
         assert_eq!(super::has_code_runtime(), cfg!(feature = "js"));
+    }
+
+    #[test]
+    fn the_isolation_contract_never_claims_a_heap_sandbox() {
+        assert_eq!(super::CODE_RUNTIME_ISOLATION, "cooperative-trusted-code");
     }
 }

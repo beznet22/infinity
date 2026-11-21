@@ -80,21 +80,58 @@ fi
 
 MODE="${SANDBOX_API_WASM_MODE-scenarios}"
 case "$MODE" in
-  scenarios) suffix="" ;;
-  opfs) suffix="?mode=opfs" ;;
-  *) printf 'unknown WASM mode: %s\n' "$MODE" >&2; exit 2 ;;
+  scenarios)
+    suffix=""
+    page="index.html"
+    driver="browser-driver.mjs"
+    log="wasm-browser.log"
+    ;;
+  opfs)
+    suffix="?mode=opfs"
+    page="index.html"
+    driver="browser-driver.mjs"
+    log="wasm-opfs.log"
+    ;;
+  quota)
+    suffix="?mode=quota"
+    page="index.html"
+    driver="browser-driver.mjs"
+    log="wasm-quota.log"
+    ;;
+  contention)
+    suffix=""
+    page="lock.html"
+    driver="contention-driver.mjs"
+    log="wasm-contention.log"
+    ;;
+  matrix)
+    suffix=""
+    page=""
+    driver="cross-browser.mjs"
+    log="wasm-matrix.log"
+    ;;
+  *)
+    printf 'unknown WASM mode: %s\n' "$MODE" >&2
+    exit 2
+    ;;
 esac
-GOOGLE_CHROME="$BROWSER" node \
-  "$CRATE_DIR/examples/api_scenarios/web/browser-driver.mjs" \
-  "http://127.0.0.1:$PORT/crates/sandbox-embedded/examples/api_scenarios/web/index.html$suffix" \
-  "$PROFILE" >"$OUT_DIR/wasm-browser.log" 2>&1
+SANDBOX_API_QUOTA_BYTES="${SANDBOX_API_QUOTA_BYTES:-1048576}" \
+  GOOGLE_CHROME="$BROWSER" node \
+  "$CRATE_DIR/examples/api_scenarios/web/$driver" \
+  "http://127.0.0.1:$PORT/crates/sandbox-embedded/examples/api_scenarios/web/$page$suffix" \
+  "$PROFILE" >"$OUT_DIR/$log" 2>&1
 browser_status=$?
 "$BROWSER" --version >"$OUT_DIR/wasm-browser-version.txt" 2>&1
-cat "$OUT_DIR/wasm-browser.log"
+cat "$OUT_DIR/$log"
 if ((browser_status != 0)); then
   exit "$browser_status"
 fi
-if ! grep -q '"title":"SANDBOX_API_DONE_PASS"' "$OUT_DIR/wasm-browser.log"; then
+if [[ "$MODE" == "contention" || "$MODE" == "matrix" ]]; then
+  if ! grep -q '"passed":true' "$OUT_DIR/$log"; then
+    printf 'browser matrix or lock contention did not pass\n' >&2
+    exit 1
+  fi
+elif ! grep -q '"title":"SANDBOX_API_DONE_PASS"' "$OUT_DIR/$log"; then
   printf 'browser scenarios did not report SANDBOX_API_DONE_PASS\n' >&2
   exit 1
 fi

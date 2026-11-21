@@ -23,6 +23,7 @@ pub fn sandbox_capabilities() -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(&serde_json::json!({
         "backend": sandbox_embedded::BACKEND_ID,
         "has_code_runtime": sandbox_embedded::has_code_runtime(),
+        "code_runtime_isolation": sandbox_embedded::CODE_RUNTIME_ISOLATION,
         "supported_commands": Shell::supported(),
     }))
     .map_err(js_error)
@@ -205,6 +206,24 @@ impl BrowserSandbox {
             "deleted_files": commit.deleted_files,
         }))
         .map_err(js_error)
+    }
+
+    /// Read the origin's approximate storage budget and persistence state.
+    #[wasm_bindgen]
+    pub async fn storage_health(&self) -> Result<JsValue, JsValue> {
+        let health = opfs::storage_health().await.map_err(js_error)?;
+        serde_wasm_bindgen::to_value(&serde_json::json!({
+            "usage": health.usage,
+            "quota": health.quota,
+            "persisted": health.persisted,
+        }))
+        .map_err(js_error)
+    }
+
+    /// Ask the host browser for best-effort persistent storage.
+    #[wasm_bindgen]
+    pub async fn request_persistence(&self) -> Result<bool, JsValue> {
+        opfs::request_persistence().await.map_err(js_error)
     }
 
     /// Remove this workspace's persisted state.
