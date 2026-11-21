@@ -326,6 +326,66 @@ mod native {
                 SandboxError::Other(format!("path has no final component: {relative}"))
             })
         }
+
+        #[cfg(target_os = "android")]
+        fn android_atomic_write<F>(&self, relative: &str, write: F) -> Result<(), SandboxError>
+        where
+            F: FnOnce(&mut cap_std::fs::File) -> std::io::Result<()>,
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let destination = Self::file_name(relative)?;
+            let parent = self.parent_dir(relative)?;
+            let existing_permissions = match parent.metadata(destination) {
+                Ok(metadata) => Some(metadata.permissions()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(SandboxError::Io(error)),
+            };
+
+            let mut last_error = None;
+            for _ in 0..1_000 {
+                let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let temp_name = format!(
+                    "{}.infinity-tmp-{}-{sequence}",
+                    destination.to_string_lossy(),
+                    std::process::id()
+                );
+                let mut options = cap_std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                let mut file = match parent.open_with(&temp_name, &options) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                    Err(error) => return Err(SandboxError::Io(error)),
+                };
+                let outcome = write(&mut file)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| {
+                        existing_permissions
+                            .map_or(Ok(()), |permissions| file.set_permissions(permissions))
+                    })
+                    .and_then(|()| parent.rename(&temp_name, &parent, destination));
+                if let Err(error) = outcome {
+                    drop(file);
+                    return match parent.remove_file(&temp_name) {
+                        Ok(()) => Err(SandboxError::Io(error)),
+                        Err(cleanup) => Err(SandboxError::Other(format!(
+                            "atomic write of {relative} failed ({error}) and cleanup failed ({cleanup})"
+                        ))),
+                    };
+                }
+                return Ok(());
+            }
+            Err(SandboxError::Io(last_error.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not allocate a temporary file name",
+                )
+            })))
+        }
     }
 
     impl SandboxFs for CapFs {
@@ -349,8 +409,13 @@ mod native {
             {
                 self.dir.create_dir_all(parent)?;
             }
-            let parent = self.parent_dir(&relative)?;
-            parent.atomic_write(Self::file_name(&relative)?, contents)?;
+            #[cfg(target_os = "android")]
+            self.android_atomic_write(&relative, |target| target.write_all(contents))?;
+            #[cfg(not(target_os = "android"))]
+            {
+                let parent = self.parent_dir(&relative)?;
+                parent.atomic_write(Self::file_name(&relative)?, contents)?;
+            }
             Ok(())
         }
 
@@ -482,15 +547,25 @@ mod native {
             {
                 self.dir.create_dir_all(parent)?;
             }
-            let mut source = self.io(from)?;
-            let parent = self.parent_dir(&relative)?;
-            parent.atomic_replace_with(
-                Self::file_name(&relative)?,
-                |target| -> Result<(), SandboxError> {
-                    std::io::copy(&mut source, target)?;
-                    Ok(())
-                },
-            )?;
+            #[cfg(target_os = "android")]
+            {
+                let mut source = self.io(from)?;
+                self.android_atomic_write(&relative, |target| {
+                    std::io::copy(&mut source, target).map(|_| ())
+                })?;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let mut source = self.io(from)?;
+                let parent = self.parent_dir(&relative)?;
+                parent.atomic_replace_with(
+                    Self::file_name(&relative)?,
+                    |target| -> Result<(), SandboxError> {
+                        std::io::copy(&mut source, target)?;
+                        Ok(())
+                    },
+                )?;
+            }
             Ok(())
         }
 
