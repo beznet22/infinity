@@ -32,6 +32,7 @@ pub mod commands;
 pub mod dispatch;
 pub mod executor;
 pub mod fs;
+pub mod limits;
 pub mod metadata;
 pub mod opfs;
 pub mod segments;

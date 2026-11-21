@@ -30,6 +30,12 @@ pub fn ls(fs: &dyn SandboxFs, target: &SandboxPath, all: bool) -> Result<String,
 /// `cat` — file contents verbatim.
 pub fn cat(fs: &dyn SandboxFs, target: &SandboxPath) -> Result<String, SandboxError> {
     let bytes = fs.read(target)?;
+    if bytes.len() > crate::limits::MAX_TEXT_INPUT_BYTES {
+        return Err(SandboxError::Other(format!(
+            "cat: {target}: input exceeds {} bytes",
+            crate::limits::MAX_TEXT_INPUT_BYTES
+        )));
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -186,7 +192,8 @@ pub fn find(
         return Err(SandboxError::Other(format!("find: {root}: no such file")));
     }
     let mut out = String::new();
-    walk(fs, root, pattern, &mut out)?;
+    let mut entries = 0usize;
+    walk(fs, root, pattern, &mut out, 0, &mut entries)?;
     Ok(out)
 }
 
@@ -195,7 +202,15 @@ fn walk(
     dir: &SandboxPath,
     pattern: Option<&str>,
     out: &mut String,
+    depth: usize,
+    entries: &mut usize,
 ) -> Result<(), SandboxError> {
+    if depth > crate::limits::MAX_WALK_DEPTH {
+        return Err(SandboxError::Other(format!(
+            "find: directory depth exceeds {}",
+            crate::limits::MAX_WALK_DEPTH
+        )));
+    }
     let matches = |name: &str| pattern.is_none_or(|needle| name.contains(needle));
     if matches(dir.file_name()) {
         out.push_str(&format!("{}\n", dir.as_virtual()));
@@ -204,9 +219,16 @@ fn walk(
         return Ok(());
     }
     for entry in fs.list(dir)? {
+        *entries += 1;
+        if *entries > crate::limits::MAX_WALK_ENTRIES {
+            return Err(SandboxError::Other(format!(
+                "find: entry count exceeds {}",
+                crate::limits::MAX_WALK_ENTRIES
+            )));
+        }
         let child = crate::fs::resolve(&dir.as_virtual(), &entry.name)?;
         if entry.is_dir {
-            walk(fs, &child, pattern, out)?;
+            walk(fs, &child, pattern, out, depth + 1, entries)?;
         } else if matches(&entry.name) {
             out.push_str(&format!("{}\n", child.as_virtual()));
         }

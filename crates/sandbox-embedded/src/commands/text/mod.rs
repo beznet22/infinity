@@ -24,8 +24,9 @@ pub fn grep(
     let regex = regex_lite::Regex::new(pattern)
         .map_err(|error| SandboxError::Other(format!("grep: bad pattern: {error}")))?;
     let mut out = String::new();
+    let mut entries = 0usize;
     if fs.is_dir(root) {
-        search_dir(fs, root, &regex, include, &mut out)?;
+        search_dir(fs, root, &regex, include, &mut out, 0, &mut entries)?;
     } else {
         search_file(fs, root, &regex, &mut out)?;
     }
@@ -38,11 +39,26 @@ fn search_dir(
     regex: &regex_lite::Regex,
     include: Option<&str>,
     out: &mut String,
+    depth: usize,
+    entries: &mut usize,
 ) -> Result<(), SandboxError> {
+    if depth > crate::limits::MAX_WALK_DEPTH {
+        return Err(SandboxError::Other(format!(
+            "grep: directory depth exceeds {}",
+            crate::limits::MAX_WALK_DEPTH
+        )));
+    }
     for entry in fs.list(dir)? {
+        *entries += 1;
+        if *entries > crate::limits::MAX_WALK_ENTRIES {
+            return Err(SandboxError::Other(format!(
+                "grep: entry count exceeds {}",
+                crate::limits::MAX_WALK_ENTRIES
+            )));
+        }
         let child = crate::fs::resolve(&dir.as_virtual(), &entry.name)?;
         if entry.is_dir {
-            search_dir(fs, &child, regex, include, out)?;
+            search_dir(fs, &child, regex, include, out, depth + 1, entries)?;
         } else if include.is_none_or(|needle| entry.name.contains(needle)) {
             search_file(fs, &child, regex, out)?;
         }

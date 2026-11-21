@@ -193,6 +193,12 @@ pub fn read_text(
     let bytes = fs
         .read(&path)
         .map_err(|error| sandbox_core::error::SandboxError::Other(format!("{name}: {error}")))?;
+    if bytes.len() > crate::limits::MAX_TEXT_INPUT_BYTES {
+        return Err(sandbox_core::error::SandboxError::Other(format!(
+            "{name}: input exceeds {} bytes",
+            crate::limits::MAX_TEXT_INPUT_BYTES
+        )));
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

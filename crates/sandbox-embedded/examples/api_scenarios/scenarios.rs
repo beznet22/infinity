@@ -272,6 +272,7 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
             sandbox_embedded::js::RuntimeLimits {
                 max_loop_iterations: 1_000,
                 max_recursion_depth: 20,
+                ..sandbox_embedded::js::RuntimeLimits::default()
             },
         );
         require(limited.is_err(), "infinite JavaScript loop was not stopped")?;

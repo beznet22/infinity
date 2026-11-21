@@ -6,8 +6,10 @@
 //! budget headroom, while the shell alone is 19,928. A host that omits the
 //! feature must not advertise `execute_code`.
 //!
-//! The context is bounded, and the bounds are what make this safe to run inside
-//! a turn: a runaway `while (true)` must terminate, not stall a worker.
+//! The context is cooperatively bounded for trusted model-written code: loop,
+//! recursion, stack, source, I/O, transcript and output limits stop runaway
+//! work or accidental allocation growth. This is **not heap isolation**; a
+//! hostile script still requires a separately supervised runtime.
 
 use std::sync::{Arc, Mutex};
 
@@ -27,13 +29,28 @@ pub struct RuntimeLimits {
     pub max_loop_iterations: u64,
     /// Maximum recursion depth for a call.
     pub max_recursion_depth: usize,
+    /// Maximum VM stack size.
+    pub max_stack_size: usize,
+    /// Maximum script source bytes.
+    pub max_source_bytes: usize,
+    /// Maximum bytes moved through one host filesystem operation.
+    pub max_io_bytes: usize,
+    /// Maximum rendered result bytes.
+    pub max_output_bytes: usize,
+    /// Maximum accumulated `shell.exec` transcript bytes.
+    pub max_transcript_bytes: usize,
 }
 
 impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
             max_loop_iterations: 1_000_000,
-            max_recursion_depth: 400,
+            max_recursion_depth: 128,
+            max_stack_size: 512,
+            max_source_bytes: 256 * 1024,
+            max_io_bytes: 8 * 1024 * 1024,
+            max_output_bytes: 1024 * 1024,
+            max_transcript_bytes: 1024 * 1024,
         }
     }
 }
@@ -55,6 +72,7 @@ pub struct ScriptOutput {
 #[derive(Clone)]
 struct HostHandle {
     fs: Arc<dyn SandboxFs>,
+    limits: RuntimeLimits,
     cwd: Arc<Mutex<String>>,
     transcript: Arc<Mutex<String>>,
 }
@@ -85,8 +103,15 @@ pub fn execute(
     source: &str,
     limits: RuntimeLimits,
 ) -> Result<ScriptOutput, SandboxError> {
+    if source.len() > limits.max_source_bytes {
+        return Err(SandboxError::Other(format!(
+            "script source exceeds {} bytes",
+            limits.max_source_bytes
+        )));
+    }
     let handle = HostHandle {
         fs,
+        limits,
         cwd: Arc::new(Mutex::new(cwd.to_owned())),
         transcript: Arc::new(Mutex::new(String::new())),
     };
@@ -98,6 +123,9 @@ pub fn execute(
     context
         .runtime_limits_mut()
         .set_recursion_limit(limits.max_recursion_depth);
+    context
+        .runtime_limits_mut()
+        .set_stack_size_limit(limits.max_stack_size);
 
     install(&mut context, handle.clone())?;
 
@@ -110,13 +138,19 @@ pub fn execute(
         false => value
             .to_string(&mut context)
             .map(|text| text.to_std_string_escaped())
-            .unwrap_or_default(),
+            .map_err(|error| SandboxError::Other(format!("cannot render result: {error}")))?,
     };
+    if rendered.len() > limits.max_output_bytes {
+        return Err(SandboxError::Other(format!(
+            "script result exceeds {} bytes",
+            limits.max_output_bytes
+        )));
+    }
     let transcript = handle
         .transcript
         .lock()
         .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .map_err(|_| SandboxError::Other("script transcript lock is poisoned".to_owned()))?;
 
     Ok(ScriptOutput {
         value: rendered,
@@ -206,20 +240,26 @@ fn fail(message: impl Into<String>) -> JsError {
     JsError::from_native(boa_engine::JsNativeError::error().with_message(message.into()))
 }
 
-fn cwd_of(handle: &HostHandle) -> String {
+fn cwd_of(handle: &HostHandle) -> Result<String, JsError> {
     handle
         .cwd
         .lock()
         .map(|guard| guard.clone())
-        .unwrap_or_else(|_| crate::fs::SANDBOX_ROOT.to_owned())
+        .map_err(|_| fail("script working-directory lock is poisoned"))
 }
 
 fn read(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let Some(name) = argument(args, 0, context) else {
         return Err(fail("fs.read: missing path"));
     };
-    let path = resolve(&cwd_of(handle), &name).map_err(|e| fail(e.to_string()))?;
+    let path = resolve(&cwd_of(handle)?, &name).map_err(|e| fail(e.to_string()))?;
     let bytes = handle.fs.read(&path).map_err(|e| fail(e.to_string()))?;
+    if bytes.len() > handle.limits.max_io_bytes {
+        return Err(fail(format!(
+            "fs.read: input exceeds {} bytes",
+            handle.limits.max_io_bytes
+        )));
+    }
     Ok(JsValue::from(boa_engine::JsString::from(
         String::from_utf8_lossy(&bytes).into_owned(),
     )))
@@ -230,7 +270,13 @@ fn write(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result
     else {
         return Err(fail("fs.write: expected a path and contents"));
     };
-    let path = resolve(&cwd_of(handle), &name).map_err(|e| fail(e.to_string()))?;
+    if contents.len() > handle.limits.max_io_bytes {
+        return Err(fail(format!(
+            "fs.write: input exceeds {} bytes",
+            handle.limits.max_io_bytes
+        )));
+    }
+    let path = resolve(&cwd_of(handle)?, &name).map_err(|e| fail(e.to_string()))?;
     handle
         .fs
         .write(&path, contents.as_bytes())
@@ -240,8 +286,14 @@ fn write(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result
 
 fn list(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let name = argument(args, 0, context).unwrap_or_else(|| ".".to_owned());
-    let path = resolve(&cwd_of(handle), &name).map_err(|e| fail(e.to_string()))?;
+    let path = resolve(&cwd_of(handle)?, &name).map_err(|e| fail(e.to_string()))?;
     let entries = handle.fs.list(&path).map_err(|e| fail(e.to_string()))?;
+    if entries.len() > crate::limits::MAX_WALK_ENTRIES {
+        return Err(fail(format!(
+            "fs.ls: entry count exceeds {}",
+            crate::limits::MAX_WALK_ENTRIES
+        )));
+    }
     let names: Vec<JsValue> = entries
         .into_iter()
         .map(|entry| JsValue::from(boa_engine::JsString::from(entry.name)))
@@ -253,15 +305,41 @@ fn exec(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<
     let Some(line) = argument(args, 0, context) else {
         return Err(fail("shell.exec: missing command"));
     };
-    let cwd = cwd_of(handle);
+    if line.len() > handle.limits.max_io_bytes {
+        return Err(fail(format!(
+            "shell.exec: command exceeds {} bytes",
+            handle.limits.max_io_bytes
+        )));
+    }
+    let cwd = cwd_of(handle)?;
     let mut shell = Shell::with_cwd(handle.fs.as_ref(), cwd);
     let output = shell.run(&line);
-    if let Ok(mut transcript) = handle.transcript.lock() {
-        transcript.push_str(&output.stdout);
-        transcript.push_str(&output.stderr);
+    let mut transcript = handle
+        .transcript
+        .lock()
+        .map_err(|_| fail("script transcript lock is poisoned"))?;
+    if transcript
+        .len()
+        .saturating_add(output.stdout.len())
+        .saturating_add(output.stderr.len())
+        > handle.limits.max_transcript_bytes
+    {
+        return Err(fail(format!(
+            "shell.exec: transcript exceeds {} bytes",
+            handle.limits.max_transcript_bytes
+        )));
     }
+    transcript.push_str(&output.stdout);
+    transcript.push_str(&output.stderr);
+    drop(transcript);
     if !output.success() {
         return Err(fail(output.stderr));
+    }
+    if output.stdout.len() > handle.limits.max_output_bytes {
+        return Err(fail(format!(
+            "shell.exec: output exceeds {} bytes",
+            handle.limits.max_output_bytes
+        )));
     }
     Ok(JsValue::from(boa_engine::JsString::from(output.stdout)))
 }
@@ -285,9 +363,48 @@ mod tests {
             RuntimeLimits {
                 max_loop_iterations: 10_000,
                 max_recursion_depth: 100,
+                ..RuntimeLimits::default()
             },
         );
         assert!(outcome.is_err(), "an infinite loop must not return Ok");
+    }
+
+    #[test]
+    fn source_io_output_and_transcript_limits_are_enforced() {
+        let (fs, _dir) = memory();
+        let shared_fs = shared(fs);
+        let oversized = format!("/*{}*/ 1", "x".repeat(300 * 1024));
+        let error = execute(
+            Arc::clone(&shared_fs),
+            crate::fs::SANDBOX_ROOT,
+            &oversized,
+            RuntimeLimits::default(),
+        )
+        .expect_err("bug: oversized source ran");
+        assert!(error.to_string().contains("source"), "{error}");
+
+        let tight = RuntimeLimits {
+            max_io_bytes: 16,
+            max_transcript_bytes: 8,
+            ..RuntimeLimits::default()
+        };
+        let error = execute(
+            Arc::clone(&shared_fs),
+            crate::fs::SANDBOX_ROOT,
+            "fs.write('too-big', '01234567890123456789')",
+            tight,
+        )
+        .expect_err("bug: oversized write ran");
+        assert!(error.to_string().contains("input exceeds"), "{error}");
+
+        let error = execute(
+            Arc::clone(&shared_fs),
+            crate::fs::SANDBOX_ROOT,
+            "shell.exec('echo 0123456789')",
+            tight,
+        )
+        .expect_err("bug: oversized transcript ran");
+        assert!(error.to_string().contains("transcript"), "{error}");
     }
 
     #[test]

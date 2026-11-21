@@ -172,6 +172,14 @@ impl<'a> Shell<'a> {
         // `cd` mutates the working directory, so the state is read back.
         self.cwd = state.cwd;
 
+        if output.stdout.len().saturating_add(output.stderr.len())
+            > crate::limits::MAX_COMMAND_OUTPUT_BYTES
+        {
+            return CommandOutput::fail(format!(
+                "command output exceeds {} bytes",
+                crate::limits::MAX_COMMAND_OUTPUT_BYTES
+            ));
+        }
         output = self.apply_redirect(redirect, output);
         output
     }
@@ -344,6 +352,42 @@ mod tests {
         let output = shell.run("echo data >> dir");
         assert!(!output.success());
         assert!(fs.is_dir(&at("dir")));
+    }
+
+    #[test]
+    fn command_input_output_and_walk_limits_are_enforced() {
+        let (fs, _dir) = memory();
+        fs.write(
+            &at("large.txt"),
+            &vec![b'x'; crate::limits::MAX_TEXT_INPUT_BYTES + 1],
+        )
+        .expect("bug: write oversized input");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("cat large.txt");
+        assert!(!output.success());
+        assert!(output.stderr.contains("exceeds"), "{}", output.stderr);
+
+        let command = format!(
+            "printf {}",
+            "y".repeat(crate::limits::MAX_COMMAND_OUTPUT_BYTES + 1)
+        );
+        let output = shell.run(&command);
+        assert!(!output.success());
+        assert!(
+            output.stderr.contains("output exceeds"),
+            "{}",
+            output.stderr
+        );
+
+        let deep = (0..=crate::limits::MAX_WALK_DEPTH)
+            .map(|index| format!("d{index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        fs.create_dir_all(&at(&deep))
+            .expect("bug: create deep tree");
+        let output = shell.run("find .");
+        assert!(!output.success());
+        assert!(output.stderr.contains("depth"), "{}", output.stderr);
     }
 
     #[test]
