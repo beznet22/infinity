@@ -254,6 +254,80 @@ mod tests {
     }
 
     #[test]
+    fn missing_filter_inputs_are_errors_not_empty_success() {
+        let (fs, _dir) = memory();
+        let mut shell = Shell::new(fs.as_ref());
+        for line in [
+            "head -n 1 missing.txt",
+            "tail -n 1 missing.txt",
+            "wc missing.txt",
+            "sort missing.txt",
+            "uniq missing.txt",
+            "cut -d , -f 1 missing.csv",
+            "sed s/a/b/ missing.txt",
+            "awk '{print}' missing.txt",
+            "grep needle missing.txt",
+        ] {
+            let output = shell.run(line);
+            assert!(!output.success(), "{line} unexpectedly succeeded");
+            assert!(
+                output.stderr.contains("missing"),
+                "{line} did not report the missing path: {}",
+                output.stderr
+            );
+        }
+        #[cfg(feature = "jq")]
+        {
+            let output = shell.run("jq . missing.json");
+            assert!(!output.success(), "jq missing file unexpectedly succeeded");
+        }
+    }
+
+    #[test]
+    fn option_values_are_consumed_and_stdout_is_exact() {
+        let (fs, _dir) = memory();
+        fs.write(&at("fields.csv"), b"a,b\nc,d\n")
+            .expect("bug: write fields");
+        fs.write(&at("docs/hit.md"), b"needle\n")
+            .expect("bug: write md");
+        fs.write(&at("docs/skip.txt"), b"needle\n")
+            .expect("bug: write txt");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("cut -d , -f 2 fields.csv");
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, "b\nd\n");
+        let output = shell.run("awk -F , '{print $1}' fields.csv");
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, "a\nc\n");
+        let output = shell.run("grep --include .md needle docs");
+        assert!(output.success(), "{}", output.stderr);
+        assert!(output.stdout.contains("hit.md"), "{}", output.stdout);
+        assert!(!output.stdout.contains("skip.txt"), "{}", output.stdout);
+        let output = shell.run("head -n 1 fields.csv");
+        assert_eq!(output.stdout, "a,b\n");
+    }
+
+    #[test]
+    fn invalid_option_values_are_refused() {
+        let (fs, _dir) = memory();
+        fs.write(&at("data"), b"a\n").expect("bug: write data");
+        let mut shell = Shell::new(fs.as_ref());
+        for line in [
+            "head -n nope data",
+            "cut -f nope data",
+            "cut -c 0-2 data",
+            "cut -d too-long -f 1 data",
+            "awk -F too-long '{print}' data",
+            "grep --include",
+            "cat -z data",
+        ] {
+            let output = shell.run(line);
+            assert!(!output.success(), "{line} unexpectedly succeeded");
+            assert!(!output.stderr.is_empty(), "{line} had no error message");
+        }
+    }
+
+    #[test]
     fn a_pipeline_feeds_one_stage_into_the_next() {
         let (fs, _dir) = memory();
         fs.write(&at("data.txt"), b"apple\nbanana\napricot\n")

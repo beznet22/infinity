@@ -99,47 +99,101 @@ pub fn extract_redirect(cwd: &str, stage: &str) -> (String, Redirect) {
     }
 }
 
-/// Everything in `args` that is not an option, in order.
-pub fn operands(args: &[String]) -> Vec<&String> {
-    args.iter().filter(|arg| !arg.starts_with('-')).collect()
+/// One option a command accepts.
+#[derive(Debug, Clone, Copy)]
+pub struct OptionSpec {
+    pub name: &'static str,
+    pub takes_value: bool,
 }
 
-/// Operands once flag values are removed, so `head -n 5 file.txt` yields only
-/// `file.txt` and `5` is not mistaken for a filename.
-pub fn operands_after_flags(args: &[String], flags_with_values: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
+/// Options and operands after command-specific parsing.
+#[derive(Debug, Default)]
+pub struct ParsedArgs {
+    flags: std::collections::BTreeSet<&'static str>,
+    values: std::collections::BTreeMap<&'static str, String>,
+    pub operands: Vec<String>,
+}
+
+impl ParsedArgs {
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+}
+
+/// Parse options once, consuming their values instead of treating them as operands.
+pub fn parse_args(
+    command: &str,
+    args: &[String],
+    specs: &[OptionSpec],
+) -> Result<ParsedArgs, sandbox_core::error::SandboxError> {
+    let mut parsed = ParsedArgs::default();
     let mut index = 0;
+    let mut literal = false;
     while index < args.len() {
         let arg = &args[index];
-        if flags_with_values.contains(&arg.as_str()) {
-            // Skip the flag and its value.
-            index += 2;
+        if literal {
+            parsed.operands.push(arg.clone());
+            index += 1;
             continue;
         }
-        if !arg.starts_with('-') {
-            out.push(arg.clone());
+        if arg == "--" {
+            literal = true;
+            index += 1;
+            continue;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            parsed.operands.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        let (name, attached) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+        let spec = specs.iter().find(|spec| spec.name == name).ok_or_else(|| {
+            sandbox_core::error::SandboxError::Other(format!(
+                "{command}: unsupported option {name}"
+            ))
+        })?;
+        if spec.takes_value {
+            let value = match attached {
+                Some(value) => value.to_owned(),
+                None => {
+                    index += 1;
+                    args.get(index).cloned().ok_or_else(|| {
+                        sandbox_core::error::SandboxError::Other(format!(
+                            "{command}: option {name} requires a value"
+                        ))
+                    })?
+                }
+            };
+            parsed.values.insert(spec.name, value);
+        } else if attached.is_some() {
+            return Err(sandbox_core::error::SandboxError::Other(format!(
+                "{command}: option {name} does not take a value"
+            )));
+        } else {
+            parsed.flags.insert(spec.name);
         }
         index += 1;
     }
-    out
+    Ok(parsed)
 }
 
-/// The value of a flag that takes one, as in `-n 5` or `-d ,`.
-///
-/// Returns the value and the number of extra tokens it consumed, so a caller
-/// can advance past it and not mistake `5` for a filename.
-pub fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<(&'a str, usize)> {
-    let position = args.iter().position(|arg| arg == flag)?;
-    let value = args.get(position + 1)?;
-    Some((value.as_str(), 2))
-}
-
-/// Read a sandbox file as text, or empty when it is missing.
-pub fn read_or_empty(fs: &dyn crate::fs::SandboxFs, cwd: &str, name: &str) -> String {
-    resolve(cwd, name)
-        .and_then(|path| fs.read(&path))
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+/// Read a sandbox file as text. Missing or unreadable files remain errors.
+pub fn read_text(
+    fs: &dyn crate::fs::SandboxFs,
+    cwd: &str,
+    name: &str,
+) -> Result<String, sandbox_core::error::SandboxError> {
+    let path = resolve(cwd, name)?;
+    let bytes = fs
+        .read(&path)
+        .map_err(|error| sandbox_core::error::SandboxError::Other(format!("{name}: {error}")))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -191,12 +245,46 @@ mod tests {
     }
 
     #[test]
-    fn operands_drop_options_and_flag_value_finds_numbers() {
+    fn options_consume_their_values_once() {
         let args: Vec<String> = ["-n", "5", "file.txt"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(operands(&args), vec!["5", "file.txt"]);
-        assert_eq!(flag_value(&args, "-n").map(|(v, _)| v), Some("5"));
+        let parsed = parse_args(
+            "head",
+            &args,
+            &[OptionSpec {
+                name: "-n",
+                takes_value: true,
+            }],
+        )
+        .expect("bug: parse head arguments");
+        assert_eq!(parsed.value("-n"), Some("5"));
+        assert_eq!(parsed.operands, ["file.txt"]);
+    }
+
+    #[test]
+    fn option_values_that_start_with_a_hyphen_are_values() {
+        let args: Vec<String> = ["-d", "-", "file.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let parsed = parse_args(
+            "cut",
+            &args,
+            &[OptionSpec {
+                name: "-d",
+                takes_value: true,
+            }],
+        )
+        .expect("bug: parse cut arguments");
+        assert_eq!(parsed.value("-d"), Some("-"));
+        assert_eq!(parsed.operands, ["file.txt"]);
+    }
+
+    #[test]
+    fn unknown_options_are_refused() {
+        let args = vec!["--nope".to_owned()];
+        assert!(parse_args("head", &args, &[]).is_err());
     }
 }

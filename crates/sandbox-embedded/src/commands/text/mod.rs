@@ -56,9 +56,9 @@ fn search_file(
     regex: &regex_lite::Regex,
     out: &mut String,
 ) -> Result<(), SandboxError> {
-    let Ok(bytes) = fs.read(path) else {
-        return Ok(());
-    };
+    let bytes = fs
+        .read(path)
+        .map_err(|error| SandboxError::Other(format!("grep: {}: {error}", path.as_virtual())))?;
     let text = String::from_utf8_lossy(&bytes);
     for (index, line) in text.lines().enumerate() {
         if regex.is_match(line) {
