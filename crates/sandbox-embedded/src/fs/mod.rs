@@ -187,6 +187,17 @@ pub trait SandboxFs: Send + Sync {
 
     /// Copy a file within the sandbox.
     fn copy(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError>;
+
+    /// Make a completed file durable before returning.
+    ///
+    /// Native backends sync the file and its parent directory. Memory and OPFS
+    /// backends have no synchronous durability operation; OPFS persistence is
+    /// committed through its asynchronous adapter.
+    fn commit(&self, _path: &SandboxPath) -> Result<(), SandboxError> {
+        Err(SandboxError::Other(
+            "this backend has no synchronous durable commit operation".to_owned(),
+        ))
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -200,6 +211,7 @@ pub use wasm::MemoryFs;
 mod native {
     use super::{DirEntry, SandboxFs, SandboxPath};
     use cap_std::fs::Dir;
+    use cap_std_ext::dirext::CapStdExtDirExt as _;
     use sandbox_core::error::SandboxError;
     use std::io::{Read, Write};
 
@@ -244,6 +256,19 @@ mod native {
         fn io(&self, path: &SandboxPath) -> std::io::Result<cap_std::fs::File> {
             self.dir.open(path.as_relative())
         }
+
+        fn parent_dir(&self, relative: &str) -> std::io::Result<Dir> {
+            match std::path::Path::new(relative).parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => self.dir.open_dir(parent),
+                _ => self.dir.try_clone(),
+            }
+        }
+
+        fn file_name(relative: &str) -> Result<&std::ffi::OsStr, SandboxError> {
+            std::path::Path::new(relative).file_name().ok_or_else(|| {
+                SandboxError::Other(format!("path has no final component: {relative}"))
+            })
+        }
     }
 
     impl SandboxFs for CapFs {
@@ -261,8 +286,8 @@ mod native {
             {
                 self.dir.create_dir_all(parent)?;
             }
-            let mut file = self.dir.create(relative)?;
-            file.write_all(contents)?;
+            let parent = self.parent_dir(&relative)?;
+            parent.atomic_write(Self::file_name(&relative)?, contents)?;
             Ok(())
         }
 
@@ -273,8 +298,6 @@ mod native {
             {
                 self.dir.create_dir_all(parent)?;
             }
-            // `create_new` is `O_CREAT|O_EXCL` relative to the descriptor: one
-            // operation, and it refuses to follow a symlink in any component.
             let mut options = cap_std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             let mut file = self
@@ -286,7 +309,15 @@ mod native {
                     )),
                     _ => SandboxError::Io(error),
                 })?;
-            file.write_all(contents)?;
+            if let Err(write_error) = file.write_all(contents).and_then(|()| file.flush()) {
+                drop(file);
+                return match self.dir.remove_file(&relative) {
+                    Ok(()) => Err(SandboxError::Io(write_error)),
+                    Err(cleanup_error) => Err(SandboxError::Other(format!(
+                        "exclusive create of {relative} failed ({write_error}) and cleanup failed ({cleanup_error})"
+                    ))),
+                };
+            }
             Ok(())
         }
 
@@ -345,8 +376,25 @@ mod native {
                 self.dir.create_dir_all(parent)?;
             }
             let mut source = self.io(from)?;
-            let mut target = self.dir.create(relative)?;
-            std::io::copy(&mut source, &mut target)?;
+            let parent = self.parent_dir(&relative)?;
+            parent.atomic_replace_with(
+                Self::file_name(&relative)?,
+                |target| -> Result<(), SandboxError> {
+                    std::io::copy(&mut source, target)?;
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        }
+
+        fn commit(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            let relative = path.as_relative();
+            self.io(path)?.sync_all()?;
+            #[cfg(unix)]
+            {
+                let parent = self.parent_dir(&relative)?;
+                std::fs::File::from(parent.reopen_as_ownedfd()?).sync_all()?;
+            }
             Ok(())
         }
     }

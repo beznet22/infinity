@@ -221,6 +221,16 @@ impl SandboxFs for MemoryFs {
         let contents = self.read(from)?;
         self.write(to, &contents)
     }
+
+    fn commit(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let key = key(path);
+        let state = self.read_state()?;
+        if state.files.contains_key(&key) {
+            Ok(())
+        } else {
+            Err(io(ErrorKind::NotFound, format!("file not found: {key}")))
+        }
+    }
 }
 
 fn key(path: &SandboxPath) -> String {

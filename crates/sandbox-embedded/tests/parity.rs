@@ -270,6 +270,40 @@ async fn read_file_fails_cleanly_when_the_file_is_absent() {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn native_commits_and_copies_survive_a_reopen() {
+    use sandbox_embedded::fs::SandboxFs as _;
+
+    let dir = tempfile::tempdir().expect("bug: durable fixture");
+    let path = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "durable.bin")
+        .expect("bug: resolve durable path");
+    let copied = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "copied.bin")
+        .expect("bug: resolve copied path");
+    let contents: Vec<u8> = (0..2 * 1024 * 1024).map(|index| index as u8).collect();
+    {
+        let fs = sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: open durable sandbox");
+        fs.write(&path, &contents).expect("bug: write durable file");
+        fs.commit(&path).expect("bug: commit durable file");
+        fs.copy(&path, &copied).expect("bug: copy durable file");
+        fs.commit(&copied).expect("bug: commit copied file");
+    }
+
+    let reopened =
+        sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: reopen durable sandbox");
+    assert_eq!(
+        reopened.read(&path).expect("bug: read durable file"),
+        contents
+    );
+    assert_eq!(
+        reopened.read(&copied).expect("bug: read copied file"),
+        contents
+    );
+    reopened
+        .write(&copied, b"still writable")
+        .expect("bug: atomic replacements must remain writable");
+}
+
 /// What this crate writes must be readable by real `git`.
 ///
 /// This is the assertion that separates a real object store from a private
