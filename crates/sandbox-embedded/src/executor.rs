@@ -133,8 +133,13 @@ impl SandboxExecutor for EmbeddedExecutor {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let mut shell = Shell::with_cwd(self.fs.as_ref(), start.as_virtual());
-        let output = shell.run(&line);
+        let fs = Arc::clone(&self.fs);
+        let cwd = start.as_virtual();
+        let output = crate::blocking::run(move || {
+            let mut shell = Shell::with_cwd(fs.as_ref(), cwd);
+            Ok(shell.run(&line))
+        })
+        .await?;
 
         Ok(ExecOutput {
             status: output.status,
@@ -145,12 +150,15 @@ impl SandboxExecutor for EmbeddedExecutor {
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>, SandboxError> {
         let resolved = resolve(&self.cwd, path)?;
-        self.fs.read(&resolved)
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.read(&resolved)).await
     }
 
     async fn write_file(&self, path: &str, contents: &[u8]) -> Result<(), SandboxError> {
         let resolved = resolve(&self.cwd, path)?;
-        self.fs.write(&resolved, contents)
+        let contents = contents.to_vec();
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.write(&resolved, &contents)).await
     }
 }
 

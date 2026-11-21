@@ -81,7 +81,8 @@ impl SandboxBackend for EmbeddedBackend {
         path: &str,
     ) -> Result<Vec<u8>, SandboxError> {
         let resolved = scoped_path(sandbox_dir, path)?;
-        self.fs.read(&resolved)
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.read(&resolved)).await
     }
 
     /// Write through [`SandboxFs`] rather than a host path.
@@ -92,7 +93,9 @@ impl SandboxBackend for EmbeddedBackend {
         contents: &[u8],
     ) -> Result<(), SandboxError> {
         let resolved = scoped_path(sandbox_dir, path)?;
-        self.fs.write(&resolved, contents)
+        let contents = contents.to_vec();
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.write(&resolved, &contents)).await
     }
 
     /// Create a file, refusing one that exists.
@@ -109,17 +112,20 @@ impl SandboxBackend for EmbeddedBackend {
         contents: &[u8],
     ) -> Result<(), SandboxError> {
         let resolved = scoped_path(sandbox_dir, path)?;
-        // Delegated to the filesystem, which owns atomicity: `CapFs` uses
-        // `O_CREAT|O_EXCL` and `MemoryFs` is single-writer.
-        self.fs.create_new(&resolved, contents)
+        let contents = contents.to_vec();
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.create_new(&resolved, &contents)).await
     }
 
     /// Existence through [`SandboxFs`], so `create_file` refuses correctly.
     async fn file_exists(&self, sandbox_dir: &std::path::Path, path: &str) -> bool {
-        match scoped_path(sandbox_dir, path) {
-            Ok(resolved) => self.fs.exists(&resolved),
-            Err(_) => false,
-        }
+        let Ok(resolved) = scoped_path(sandbox_dir, path) else {
+            return false;
+        };
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || Ok(fs.exists(&resolved)))
+            .await
+            .expect("bug: background sandbox existence check failed")
     }
 
     /// Search with the shell's `grep`, so the route works with no `rg`.
@@ -131,13 +137,21 @@ impl SandboxBackend for EmbeddedBackend {
         include: Option<&str>,
     ) -> Result<String, SandboxError> {
         let resolved = scoped_path(sandbox_dir, path)?;
-        crate::commands::text::grep(self.fs.as_ref(), &resolved, pattern, include)
+        let pattern = pattern.to_owned();
+        let include = include.map(str::to_owned);
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || {
+            crate::commands::text::grep(fs.as_ref(), &resolved, &pattern, include.as_deref())
+        })
+        .await
     }
 
     async fn create_sandbox(&self, state: &RepoState) -> Result<std::path::PathBuf, SandboxError> {
         let thread = state.group_id.to_string();
         let root = resolve(crate::fs::SANDBOX_ROOT, &thread)?;
-        self.fs.create_dir_all(&root)?;
+        let fs = Arc::clone(&self.fs);
+        let create_root = root.clone();
+        crate::blocking::run(move || fs.create_dir_all(&create_root)).await?;
         let mut created = self
             .created
             .lock()
@@ -172,9 +186,14 @@ impl SandboxBackend for EmbeddedBackend {
         group_id: &sandbox_core::ThreadId<str>,
     ) -> Result<(), SandboxError> {
         let root = resolve(crate::fs::SANDBOX_ROOT, group_id.as_ref())?;
-        if self.fs.exists(&root) {
-            self.fs.remove_dir_all(&root)?;
-        }
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || {
+            if fs.exists(&root) {
+                fs.remove_dir_all(&root)?;
+            }
+            Ok(())
+        })
+        .await?;
         let mut created = self
             .created
             .lock()
@@ -191,8 +210,10 @@ impl SandboxBackend for EmbeddedBackend {
 
     async fn init_direct(&self, repo: &str) -> Result<String, SandboxError> {
         let root = resolve(crate::fs::SANDBOX_ROOT, repo)?;
-        self.fs.create_dir_all(&root)?;
-        Ok(root.as_virtual())
+        let virtual_path = root.as_virtual();
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.create_dir_all(&root)).await?;
+        Ok(virtual_path)
     }
 
     async fn diff_files(
@@ -201,12 +222,15 @@ impl SandboxBackend for EmbeddedBackend {
         _state: &RepoState,
     ) -> Result<Vec<ChangedFile>, SandboxError> {
         let root = scoped_path(sandbox_dir, ".")?;
-        let mut changed = Vec::new();
-        if !self.fs.exists(&root) {
-            return Ok(changed);
-        }
-        collect_changed(self.fs.as_ref(), &root, "", &mut changed)?;
-        Ok(changed)
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || {
+            let mut changed = Vec::new();
+            if fs.exists(&root) {
+                collect_changed(fs.as_ref(), &root, "", &mut changed)?;
+            }
+            Ok(changed)
+        })
+        .await
     }
 }
 

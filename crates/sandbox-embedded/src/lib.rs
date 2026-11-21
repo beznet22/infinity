@@ -27,6 +27,7 @@
 //! `docs/workspace/sandbox-dependency-verification.md` in the EdApex tree.
 
 pub mod backend;
+mod blocking;
 pub mod commands;
 pub mod dispatch;
 pub mod executor;

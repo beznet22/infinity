@@ -43,10 +43,19 @@ impl MetadataStore for EmbeddedMetadataStore {
         group_id: &sandbox_core::ThreadId<str>,
     ) -> Result<Option<RepoState>, SandboxError> {
         let path = self.path_for(group_id.as_ref())?;
-        if !self.fs.exists(&path) {
+        let read_path = path.clone();
+        let fs = Arc::clone(&self.fs);
+        let bytes = crate::blocking::run(move || {
+            if fs.exists(&read_path) {
+                fs.read(&read_path).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        let Some(bytes) = bytes else {
             return Ok(None);
-        }
-        let bytes = self.fs.read(&path)?;
+        };
         let state = serde_json::from_slice(&bytes).map_err(|error| {
             SandboxError::MetadataError(format!("cannot parse {}: {error}", path.as_virtual()))
         })?;
@@ -57,37 +66,44 @@ impl MetadataStore for EmbeddedMetadataStore {
         let path = self.path_for(state.group_id.as_ref())?;
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|error| SandboxError::MetadataError(format!("cannot serialize: {error}")))?;
-        self.fs.write(&path, &bytes)
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || fs.write(&path, &bytes)).await
     }
 
     async fn delete(&self, group_id: &sandbox_core::ThreadId<str>) -> Result<(), SandboxError> {
         let path = self.path_for(group_id.as_ref())?;
-        if self.fs.exists(&path) {
-            self.fs.remove(&path)?;
-        }
-        Ok(())
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || {
+            if fs.exists(&path) {
+                fs.remove(&path)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn list_all(&self) -> Result<Vec<RepoState>, SandboxError> {
         let dir = resolve(crate::fs::SANDBOX_ROOT, METADATA_DIR)?;
-        if !self.fs.exists(&dir) {
-            return Ok(Vec::new());
-        }
-        let mut states = Vec::new();
-        for entry in self.fs.list(&dir)? {
-            if entry.is_dir || !entry.name.ends_with(".json") {
-                continue;
+        let fs = Arc::clone(&self.fs);
+        crate::blocking::run(move || {
+            if !fs.exists(&dir) {
+                return Ok(Vec::new());
             }
-            let path = resolve(&dir.as_virtual(), &entry.name)?;
-            // One unreadable file must not hide the rest; a corrupt entry is
-            // skipped, which is what `sandbox-local`'s `list_all` does too.
-            if let Ok(bytes) = self.fs.read(&path)
-                && let Ok(state) = serde_json::from_slice(&bytes)
-            {
-                states.push(state);
+            let mut states = Vec::new();
+            for entry in fs.list(&dir)? {
+                if entry.is_dir || !entry.name.ends_with(".json") {
+                    continue;
+                }
+                let path = resolve(&dir.as_virtual(), &entry.name)?;
+                if let Ok(bytes) = fs.read(&path)
+                    && let Ok(state) = serde_json::from_slice(&bytes)
+                {
+                    states.push(state);
+                }
             }
-        }
-        Ok(states)
+            Ok(states)
+        })
+        .await
     }
 }
 

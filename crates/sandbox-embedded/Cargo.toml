@@ -66,6 +66,7 @@ boa_engine = { version = "0.22", default-features = false, features = ["jsvalue-
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cap-std = "4"
 cap-std-ext = "5.1.2"
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The OPFS transport (`src/opfs.rs`). Only the transport is async; the

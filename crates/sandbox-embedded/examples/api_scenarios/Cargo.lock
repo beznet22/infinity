@@ -1643,6 +1643,7 @@ dependencies = [
  "shell-words",
  "similar",
  "thiserror",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
