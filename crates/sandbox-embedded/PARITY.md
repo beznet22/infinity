@@ -206,20 +206,24 @@ That is now three modules, split so only the last is asynchronous:
 
 | Layer | Module | Nature |
 |---|---|---|
-| Capture the tree, encode/decode | `snapshot.rs` | synchronous, tested on every target |
-| `Snapshot` → `MemoryFs::restore` | `fs/wasm.rs` | synchronous |
+| Index the tree, stream chunks | `snapshot/codec.rs` | synchronous, bounded chunks, per-file and archive CRC32 |
+| Materialise/restore | `snapshot/mod.rs`, `fs/wasm.rs` | synchronous, staged pointer swap |
 | bytes ↔ OPFS | `opfs.rs` | **async**, `wasm` only; a native build returns a typed error |
 
-The format is a length-prefixed binary stream (`EDSNAP1\0`), not JSON: file contents are
-arbitrary bytes, and base64 in JSON would inflate a workspace by a third. A truncated buffer is
-refused rather than partially restored — half a workspace looks like a whole one to the person
-reading it.
+The format is `EDSNAP2`: a versioned, length-prefixed stream with explicit file and directory
+records, per-file checksums, an archive checksum, bounded paths/chunks/counts/bytes, and exact
+end-of-stream validation. Legacy `EDSNAP1` archives remain readable. A truncated, trailing, or
+corrupt buffer is refused.
+
+Capture holds a per-workspace read lease from index through the last chunk; mutations take the
+write lease, so a snapshot is point-in-time rather than a mixture of concurrent versions. The
+browser store uses validated workspace IDs (`sandbox-v2/workspaces/<id>`), content-addressed blobs,
+a manifest-last incremental commit, stale-blob cleanup, application Web Locks, and exclusive
+writable streams. Empty directories are preserved, and staged restore keeps the old tree on any
+failure.
 
 `CapFs::open_in(data_dir)` is the native constructor a Tauri host calls; it places the sandbox at
 `<data_dir>/agent_workspace`, so the name is defined once instead of invented per host.
-
-Known limit: an **empty directory** is not preserved, because the snapshot stores files and
-directories are implied by their paths.
 
 ## The VCS question, settled by measurement
 
@@ -243,8 +247,8 @@ objects in the standard layout, refs, and trees, written with `gix-object` + `gi
 |---|---|
 | `objects.rs` — blobs, trees, refs, `HEAD` | ✅ `git hash-object --stdin` of `hello\n` is `ce013625…464a`, and the test asserts that constant |
 | `commit.rs` — tree walk + commit object | ✅ skips `.git`, sorts directories as git sorts them |
-| `commands.rs` — `git init/status/add/commit/log/diff`, `jj init/st/diff/describe/log/new/bookmark/undo` | ✅ routed in the dispatcher |
-| `.jj/sandbox-v1.json` — change ids, bookmarks, op log | ✅ `jj describe` keeps the change id, which is the property that makes it jj-shaped |
+| `commands.rs` — `git init/status/add/commit/log/diff`, `jj init/st/diff/describe/log/new/bookmark/undo` | ✅ routed in the dispatcher; `git add` records a real staged snapshot |
+| `.jj/sandbox-v1.json` — change ids, bookmarks, view snapshots, bounded op log | ✅ undo restores the full view, IDs are monotonic, and `jj new` creates the working-copy commit |
 
 **The interop claim is tested, not asserted.** `real_git_reads_what_the_object_store_wrote`
 runs the actual `git` binary against a sandbox this crate wrote and asserts it prints the commit
@@ -278,7 +282,7 @@ Everything absent returns a typed error naming what is supported.
 | `write_escape.rs` | **Ported.** `a_symlink_outside_the_sandbox_is_not_written_through` and `concurrent_creates_cannot_both_win`. |
 | `bookmark_moved_externally.rs`, `clone_repo_switch.rs`, `jj_colocated.rs`, `nested_repo_root.rs`, `describe_changes.rs`, `migrate.rs`, `stale_workspace_cleanup.rs`, `subagent_no_squash.rs`, `tmpdir_stable.rs` | **N/A** — jj workspaces, git remotes, `TMPDIR`, or provider migration. None of those exist in a browser, and inventing them would be the overclaim this document exists to prevent. |
 
-Eleven tests in `tests/parity.rs` drive the real RAP HTTP server, so the assertions are about the
+Thirteen tests in `tests/parity.rs` drive the real RAP HTTP server, so the assertions are about the
 same protocol `sandbox-local`'s suite uses rather than a private one.
 
 ## The honest summary
@@ -295,5 +299,5 @@ Everything in this crate is stated rather than implied:
   them so the next backend does not rediscover them.
 
 What remains genuinely absent: process spawning, full jj, `git checkout`, tree-based `git diff`,
-empty-directory preservation in a snapshot, and the EdApex-side wiring that would put any of this
-in front of a person.
+and the EdApex product UI that would put any of this in front of a person. The browser host wiring
+now exists in `infinity-wasm::BrowserSandbox`.

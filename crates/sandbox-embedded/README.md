@@ -300,29 +300,27 @@ Writes `.infinity/metadata/{group_id}.json` in the same `RepoState` shape `sandb
 
 ### `Snapshot`
 
-[`src/snapshot.rs`](./src/snapshot.rs) — the browser's working copy lives in memory and is lost when
-the worker stops. This is the portable half of persisting it.
+[`src/snapshot/`](./src/snapshot/) — the browser's working copy lives in memory and is lost when the
+worker stops. This is the portable half of persisting it.
 
 ```rust
 impl Snapshot {
     pub fn capture(fs: &dyn SandboxFs) -> Result<Self, SandboxError>;
-    pub fn encode(&self) -> Vec<u8>;
+    pub fn capture_with_limits(fs: &dyn SandboxFs, limits: SnapshotLimits) -> Result<Self, SandboxError>;
+    pub fn encode(&self) -> Result<Vec<u8>, SandboxError>;
     pub fn decode(bytes: &[u8]) -> Result<Self, SandboxError>;
     pub fn len(&self) -> usize;
+    pub fn directory_len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
 }
 ```
 
-The format is a length-prefixed binary stream, not JSON — file contents are arbitrary bytes, and
-base64 in JSON would inflate a workspace by a third:
-
-```
-"EDSNAP1\0" | u32 count | repeat { u32 path_len, path, u32 bytes_len, bytes }
-```
-
-A truncated buffer is **refused**, never partially restored: half a workspace looks like a whole one
-to the person reading it. An empty directory is not preserved, because directories are implied by
-their files' paths.
+`SnapshotStream` emits bounded chunks from a live filesystem without materialising the tree, and
+`SnapshotDecoder` accepts those chunks incrementally. The `EDSNAP2` format is a versioned,
+length-prefixed stream with per-file CRC32 values, an archive CRC32, explicit file and empty-directory
+records, and configured count/depth/path/file/total/chunk limits. Legacy `EDSNAP1` archives remain
+readable. Truncated, trailing, duplicate-path, traversal, and corrupt buffers are refused.
+Capture holds a per-workspace read lease across the walk, while mutations take the write lease.
 
 ### `opfs`
 
@@ -331,16 +329,24 @@ their files' paths.
 ```rust
 pub const SNAPSHOT_FILE: &str = "sandbox-v1.snap";
 pub async fn read() -> Result<Option<Snapshot>, SandboxError>;
+pub async fn read_workspace_with_limits(workspace: &str, limits: SnapshotLimits)
+    -> Result<Option<Snapshot>, SandboxError>;
 pub async fn write(snapshot: &Snapshot) -> Result<(), SandboxError>;
-pub async fn clear() -> Result<(), SandboxError>;
+pub async fn write_incremental_workspace(workspace: &str, fs: &MemoryFs, limits: SnapshotLimits)
+    -> Result<IncrementalCommit, SandboxError>;
+pub async fn clear_workspace(workspace: &str) -> Result<(), SandboxError>;
+pub async fn with_workspace_lock<T, F>(workspace: &str, operation: F) -> Result<T, SandboxError>;
 ```
 
-`wasm` reads and writes `<opfs root>/sandbox-v1.snap` through
-`navigator.storage.getDirectory()`. **A native build returns a typed error** — a desktop host has a
-real filesystem, and a silent `Ok(())` would hide a wiring mistake.
+`wasm` reads and writes through `navigator.storage.getDirectory()`. Workspaces are validated and
+physically namespaced under `sandbox-v2/workspaces/<id>`; the unnamespaced API retains the historical
+default layout for migration. Incremental commits reuse content-addressed blobs, publish the manifest
+last, remove stale blobs, and run under application Web Locks. File writers request exclusive mode.
+**A native build returns a typed error** — a desktop host has a real filesystem, and a silent
+`Ok(())` would hide a wiring mistake.
 
 `read()` returns `None` when nothing has been written yet, because a first run must not look like a
-failure.
+failure. Non-`NotFound` DOM/cast/removal failures propagate.
 
 ### `segments`
 
@@ -446,21 +452,20 @@ typed error naming what is supported.
 
 ### Browser (WASM)
 
+`infinity-wasm` exports the browser host directly:
+
 ```rust
-// In the worker, before the first turn:
-let mut fs = MemoryFs::new();
-if let Some(snapshot) = sandbox_embedded::opfs::read().await? {
-    fs.restore(&snapshot)?;
-}
-
-// ... run turns ...
-
-// After a tool settles:
-sandbox_embedded::opfs::write(&Snapshot::capture(&fs)?).await?;
+let sandbox = infinity_wasm::BrowserSandbox::open("workspace-id".to_owned()).await?;
+let output = sandbox.run_command("echo hello > note.txt; cat note.txt".to_owned())?;
+sandbox.write_file("note.txt".to_owned(), b"updated".to_vec()).await?;
+sandbox.persist().await?; // manifest-last incremental OPFS commit
 ```
 
-Build with `default-features = false` (82 KB instead of ~2.5 MB) and publish `sandbox: "shell"`
-accordingly. `execute_code` and `jq` return typed errors naming the feature.
+`BrowserSandbox` restores a namespaced workspace, roots the embedded executor at that workspace,
+routes create/read/write/grep/diff through `EmbeddedBackend`, publishes data-derived capabilities,
+and exposes `persist`/`clear`. Build `infinity-wasm` with `sandbox-embedded` default features off;
+`execute_code` returns a typed error when its build omits JavaScript, and `jq` likewise names the
+missing feature.
 
 ### Desktop / Android (Tauri)
 
@@ -483,8 +488,8 @@ string check.
 ## Testing
 
 ```bash
-cargo test  -p sandbox-embedded                          # 131 tests
-cargo test  -p sandbox-embedded --no-default-features    # the browser build
+cargo test  -p sandbox-embedded                          # 156 unit tests + integration suites
+cargo test  -p sandbox-embedded --no-default-features    # the browser build, 125 unit tests
 cargo clippy -p sandbox-embedded --all-targets -- -D warnings
 cargo check -p sandbox-embedded --target wasm32-unknown-unknown --no-default-features
 cargo check -p sandbox-embedded --target aarch64-linux-android --lib
@@ -532,30 +537,33 @@ looks like success is the failure mode this crate is built to avoid.
 
 | File | Lines | Holds |
 |---|---|---|
-| [`src/lib.rs`](./src/lib.rs) | 85 | wiring, re-exports, `BACKEND_ID`, `has_code_runtime()` |
-| [`src/fs/mod.rs`](./src/fs/mod.rs) | 441 | `SandboxFs`, `resolve`, `SandboxPath`, `CapFs` |
-| [`src/fs/wasm.rs`](./src/fs/wasm.rs) | 162 | `MemoryFs` and `restore` |
-| [`src/dispatch/mod.rs`](./src/dispatch/mod.rs) | 308 | `Shell`, `CommandOutput`, pipeline and redirect |
-| [`src/dispatch/parse.rs`](./src/dispatch/parse.rs) | 203 | quote-aware splitting, redirect extraction |
-| [`src/dispatch/commands.rs`](./src/dispatch/commands.rs) | 449 | the command table and `supported()` |
-| [`src/commands/files.rs`](./src/commands/files.rs) | 308 | `ls cat find mkdir rm cp mv touch basename dirname mktemp diff` |
-| [`src/commands/text/mod.rs`](./src/commands/text/mod.rs) | 543 | `grep head tail wc sort uniq cut tr sed printf awk jq` |
-| [`src/commands/text/transforms.rs`](./src/commands/text/transforms.rs) | 119 | tests for the transforms above |
-| [`src/executor.rs`](./src/executor.rs) | 270 | `SandboxExecutor`, `read_segments`, `write_segments` |
-| [`src/backend.rs`](./src/backend.rs) | 341 | `SandboxBackend` and its capability predicates |
-| [`src/metadata.rs`](./src/metadata.rs) | 167 | `MetadataStore` over `SandboxFs` |
-| [`src/snapshot.rs`](./src/snapshot.rs) | 237 | capture, encode, decode |
-| [`src/opfs.rs`](./src/opfs.rs) | 188 | the async transport |
-| [`src/segments.rs`](./src/segments.rs) | 189 | `DisplaySegment` producers, base64, image detection |
-| [`src/js.rs`](./src/js.rs) | 349 | `boa_engine`, `RuntimeLimits`, host globals |
-| [`src/vcs/objects.rs`](./src/vcs/objects.rs) | 318 | loose objects, refs, trees |
-| [`src/vcs/commit.rs`](./src/vcs/commit.rs) | 151 | tree walk, commit object |
-| [`src/vcs/commands.rs`](./src/vcs/commands.rs) | 497 | `git` and `jj` |
-| [`tests/parity.rs`](./tests/parity.rs) | 316 | the contract, driven through RAP |
-| [`tests/harness/mod.rs`](./tests/harness/mod.rs) | 295 | server, callback channel, fixture |
-| [`PARITY.md`](./PARITY.md) | 299 | contract-by-contract comparison with `sandbox-local` |
+| [`src/lib.rs`](./src/lib.rs) | 87 | wiring, re-exports, `BACKEND_ID`, `has_code_runtime()` |
+| [`src/fs/mod.rs`](./src/fs/mod.rs) | 642 | `SandboxFs`, `resolve`, `SandboxPath`, `CapFs` |
+| [`src/fs/wasm.rs`](./src/fs/wasm.rs) | 461 | `MemoryFs`, dirty tracking, staged restore |
+| [`src/dispatch/mod.rs`](./src/dispatch/mod.rs) | 467 | `Shell`, `CommandOutput`, pipeline and redirect |
+| [`src/dispatch/parse.rs`](./src/dispatch/parse.rs) | 380 | quote/escape-aware splitting, option and redirect parsing |
+| [`src/dispatch/commands.rs`](./src/dispatch/commands.rs) | 758 | the command table and `supported()` |
+| [`src/commands/files.rs`](./src/commands/files.rs) | 337 | `ls cat find mkdir rm cp mv touch basename dirname mktemp diff` |
+| [`src/commands/text/mod.rs`](./src/commands/text/mod.rs) | 692 | `grep head tail wc sort uniq cut tr sed printf awk jq` |
+| [`src/commands/text/transforms.rs`](./src/commands/text/transforms.rs) | 162 | tests for the transforms above |
+| [`src/executor.rs`](./src/executor.rs) | 377 | `SandboxExecutor`, `read_segments`, `write_segments` |
+| [`src/backend.rs`](./src/backend.rs) | 442 | `SandboxBackend` and its capability predicates |
+| [`src/metadata.rs`](./src/metadata.rs) | 207 | `MetadataStore` over `SandboxFs` |
+| [`src/limits.rs`](./src/limits.rs) | 18 | shell/script resource budgets |
+| [`src/snapshot/mod.rs`](./src/snapshot/mod.rs) | 365 | snapshot model, limits, bounded capture |
+| [`src/snapshot/codec.rs`](./src/snapshot/codec.rs) | 904 | v2 streaming codec, CRC, incremental decoder |
+| [`src/opfs.rs`](./src/opfs.rs) | 1008 | async transport, namespaces, Web Locks, incremental commits |
+| [`src/segments.rs`](./src/segments.rs) | 206 | `DisplaySegment` producers, base64, image/binary detection |
+| [`src/js.rs`](./src/js.rs) | 461 | `boa_engine`, cooperative `RuntimeLimits`, host globals |
+| [`src/vcs/objects.rs`](./src/vcs/objects.rs) | 394 | loose objects, validated refs, trees |
+| [`src/vcs/commit.rs`](./src/vcs/commit.rs) | 194 | tree walk, selected-path trees, commit object |
+| [`src/vcs/commands.rs`](./src/vcs/commands.rs) | 1040 | staged Git index and jj views |
+| [`tests/parity.rs`](./tests/parity.rs) | 400 | the contract, driven through RAP |
+| [`tests/harness/mod.rs`](./tests/harness/mod.rs) | 314 | owned server, callback channel, fixture |
+| [`PARITY.md`](./PARITY.md) | 303 | contract-by-contract comparison with `sandbox-local` |
 
-Every file is under 600 lines. A module root (`mod.rs`) wires siblings; behaviour lives beside it.
+The four largest modules are the OPFS transport, snapshot codec, VCS command table, and command
+router; each is grouped by responsibility rather than split into artificial files.
 
 ---
 

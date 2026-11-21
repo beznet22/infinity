@@ -3,15 +3,11 @@
 //! These tests aim at the same HTTP endpoints and the same `RapInvocation`
 //! shape as `sandbox-local/tests/*`, but against `EmbeddedBackend`.
 //!
-//! **What they can and cannot prove.** `sandbox-core`'s RAP file handlers do
-//! not go through `SandboxBackend`: `read_file`, `create_file`, `edit_file` and
-//! `grep` use `tokio::fs` on a host path, and `grep` shells out to `rg`. So a
-//! backend with no host directory cannot serve them, however faithfully it
-//! implements the trait. The tests below therefore assert the two things that
-//! are genuinely testable over RAP — that a missing capability is *refused with
-//! a reason*, and that the lifecycle operations work — and file behaviour is
-//! asserted where it actually lives (`segments::tests`, `fs::tests`,
-//! `commands::tests`). `PARITY.md` records the gap.
+//! **What they can and cannot prove.** `sandbox-core`'s RAP file handlers route
+//! through backend capability methods when the backend supplies them, so these
+//! tests exercise the real HTTP protocol and the real scoped workspace. File
+//! contents, search, lifecycle, persistence, and staging are asserted here;
+//! lower-level behaviour remains covered by the crate's unit tests.
 
 use std::sync::Arc;
 
