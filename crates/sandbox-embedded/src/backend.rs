@@ -11,8 +11,7 @@
 //! `default-features = false`, so a process-spawning implementation cannot be
 //! written here even by accident.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use sandbox_core::error::SandboxError;
@@ -29,18 +28,12 @@ use crate::segments;
 /// already had in the workspace.
 pub struct EmbeddedBackend {
     fs: Arc<dyn SandboxFs>,
-    /// Sandboxes created this run, so `cleanup_sandbox` has something to remove
-    /// and `diff_files` can compare against the state at creation.
-    created: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl EmbeddedBackend {
     /// Create a backend over a filesystem.
     pub fn new(fs: Arc<dyn SandboxFs>) -> Self {
-        Self {
-            fs,
-            created: Mutex::new(HashMap::new()),
-        }
+        Self { fs }
     }
 
     /// The filesystem this backend operates on.
@@ -152,11 +145,6 @@ impl SandboxBackend for EmbeddedBackend {
         let fs = Arc::clone(&self.fs);
         let create_root = root.clone();
         crate::blocking::run(move || fs.create_dir_all(&create_root)).await?;
-        let mut created = self
-            .created
-            .lock()
-            .map_err(|_| SandboxError::Other("backend sandbox registry is poisoned".to_owned()))?;
-        created.insert(thread, Vec::new());
         // The virtual path is what a caller sees; there is no host path to
         // return because the filesystem may exist only in memory.
         Ok(std::path::PathBuf::from(root.as_virtual()))
@@ -194,11 +182,6 @@ impl SandboxBackend for EmbeddedBackend {
             Ok(())
         })
         .await?;
-        let mut created = self
-            .created
-            .lock()
-            .map_err(|_| SandboxError::Other("backend sandbox registry is poisoned".to_owned()))?;
-        created.remove(&group_id.to_string());
         Ok(())
     }
 
