@@ -77,21 +77,21 @@ impl SandboxBackend for EmbeddedBackend {
     /// Read through [`SandboxFs`] rather than a host path.
     async fn read_file(
         &self,
-        _sandbox_dir: &std::path::Path,
+        sandbox_dir: &std::path::Path,
         path: &str,
     ) -> Result<Vec<u8>, SandboxError> {
-        let resolved = resolve(crate::fs::SANDBOX_ROOT, path)?;
+        let resolved = scoped_path(sandbox_dir, path)?;
         self.fs.read(&resolved)
     }
 
     /// Write through [`SandboxFs`] rather than a host path.
     async fn write_file(
         &self,
-        _sandbox_dir: &std::path::Path,
+        sandbox_dir: &std::path::Path,
         path: &str,
         contents: &[u8],
     ) -> Result<(), SandboxError> {
-        let resolved = resolve(crate::fs::SANDBOX_ROOT, path)?;
+        let resolved = scoped_path(sandbox_dir, path)?;
         self.fs.write(&resolved, contents)
     }
 
@@ -104,19 +104,19 @@ impl SandboxBackend for EmbeddedBackend {
     /// overwrite.
     async fn create_file(
         &self,
-        _sandbox_dir: &std::path::Path,
+        sandbox_dir: &std::path::Path,
         path: &str,
         contents: &[u8],
     ) -> Result<(), SandboxError> {
-        let resolved = resolve(crate::fs::SANDBOX_ROOT, path)?;
+        let resolved = scoped_path(sandbox_dir, path)?;
         // Delegated to the filesystem, which owns atomicity: `CapFs` uses
         // `O_CREAT|O_EXCL` and `MemoryFs` is single-writer.
         self.fs.create_new(&resolved, contents)
     }
 
     /// Existence through [`SandboxFs`], so `create_file` refuses correctly.
-    async fn file_exists(&self, _sandbox_dir: &std::path::Path, path: &str) -> bool {
-        match resolve(crate::fs::SANDBOX_ROOT, path) {
+    async fn file_exists(&self, sandbox_dir: &std::path::Path, path: &str) -> bool {
+        match scoped_path(sandbox_dir, path) {
             Ok(resolved) => self.fs.exists(&resolved),
             Err(_) => false,
         }
@@ -125,12 +125,12 @@ impl SandboxBackend for EmbeddedBackend {
     /// Search with the shell's `grep`, so the route works with no `rg`.
     async fn grep(
         &self,
-        _sandbox_dir: &std::path::Path,
+        sandbox_dir: &std::path::Path,
         pattern: &str,
         path: &str,
         include: Option<&str>,
     ) -> Result<String, SandboxError> {
-        let resolved = resolve(crate::fs::SANDBOX_ROOT, path)?;
+        let resolved = scoped_path(sandbox_dir, path)?;
         crate::commands::text::grep(self.fs.as_ref(), &resolved, pattern, include)
     }
 
@@ -138,9 +138,11 @@ impl SandboxBackend for EmbeddedBackend {
         let thread = state.group_id.to_string();
         let root = resolve(crate::fs::SANDBOX_ROOT, &thread)?;
         self.fs.create_dir_all(&root)?;
-        if let Ok(mut created) = self.created.lock() {
-            created.insert(thread, Vec::new());
-        }
+        let mut created = self
+            .created
+            .lock()
+            .map_err(|_| SandboxError::Other("backend sandbox registry is poisoned".to_owned()))?;
+        created.insert(thread, Vec::new());
         // The virtual path is what a caller sees; there is no host path to
         // return because the filesystem may exist only in memory.
         Ok(std::path::PathBuf::from(root.as_virtual()))
@@ -161,17 +163,7 @@ impl SandboxBackend for EmbeddedBackend {
     }
 
     async fn cleanup_sandbox(&self, sandbox_dir: &std::path::Path) -> Result<(), SandboxError> {
-        let name = sandbox_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| SandboxError::Other("sandbox path has no final component".to_owned()))?;
-        let root = resolve(crate::fs::SANDBOX_ROOT, &name)?;
-        if self.fs.exists(&root) {
-            self.fs.remove_dir_all(&root)?;
-        }
-        if let Ok(mut created) = self.created.lock() {
-            created.remove(&name);
-        }
+        scoped_path(sandbox_dir, ".")?;
         Ok(())
     }
 
@@ -183,9 +175,11 @@ impl SandboxBackend for EmbeddedBackend {
         if self.fs.exists(&root) {
             self.fs.remove_dir_all(&root)?;
         }
-        if let Ok(mut created) = self.created.lock() {
-            created.remove(&group_id.to_string());
-        }
+        let mut created = self
+            .created
+            .lock()
+            .map_err(|_| SandboxError::Other("backend sandbox registry is poisoned".to_owned()))?;
+        created.remove(&group_id.to_string());
         Ok(())
     }
 
@@ -206,11 +200,7 @@ impl SandboxBackend for EmbeddedBackend {
         sandbox_dir: &std::path::Path,
         _state: &RepoState,
     ) -> Result<Vec<ChangedFile>, SandboxError> {
-        let name = sandbox_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let root = resolve(crate::fs::SANDBOX_ROOT, &name)?;
+        let root = scoped_path(sandbox_dir, ".")?;
         let mut changed = Vec::new();
         if !self.fs.exists(&root) {
             return Ok(changed);
@@ -218,6 +208,22 @@ impl SandboxBackend for EmbeddedBackend {
         collect_changed(self.fs.as_ref(), &root, "", &mut changed)?;
         Ok(changed)
     }
+}
+
+fn scoped_path(
+    sandbox_dir: &std::path::Path,
+    path: &str,
+) -> Result<crate::fs::SandboxPath, SandboxError> {
+    if std::path::Path::new(path).is_absolute() {
+        return Err(SandboxError::Other(format!(
+            "backend tool path must be relative to {sandbox_dir:?}: {path}"
+        )));
+    }
+    let base = sandbox_dir
+        .to_str()
+        .ok_or_else(|| SandboxError::Other("sandbox directory must be valid UTF-8".to_owned()))?;
+    let base = resolve(crate::fs::SANDBOX_ROOT, base)?;
+    resolve(&base.as_virtual(), path)
 }
 
 /// Walk a sandbox and describe every file as a full-content change.
@@ -309,12 +315,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_removes_the_directory() {
+    async fn ordinary_cleanup_preserves_the_cached_workspace() {
         let (fs, _dir) = memory();
         let backend = EmbeddedBackend::new(Arc::from(fs));
-        let path = backend.create_sandbox(&state("t2")).await.expect("create");
-        backend.cleanup_sandbox(&path).await.expect("cleanup");
+        let path = backend
+            .create_sandbox(&state("t2"))
+            .await
+            .expect("bug: create cached sandbox");
+        backend
+            .write_file(&path, "kept.txt", b"survives")
+            .await
+            .expect("bug: write cached sandbox");
+        backend
+            .cleanup_sandbox(&path)
+            .await
+            .expect("bug: ordinary cleanup");
+        assert_eq!(
+            backend
+                .read_file(&path, "kept.txt")
+                .await
+                .expect("bug: read after ordinary cleanup"),
+            b"survives"
+        );
+        backend
+            .cleanup_sandbox_permanently(&sandbox_core::ThreadId::from("t2".to_owned()))
+            .await
+            .expect("bug: permanent cleanup");
         assert!(!backend.fs().exists(&crate::fs::tests_support::at("t2")));
+    }
+
+    #[tokio::test]
+    async fn file_tools_are_isolated_by_sandbox_directory() {
+        let (fs, _dir) = memory();
+        let backend = EmbeddedBackend::new(Arc::from(fs));
+        let first = backend
+            .create_sandbox(&state("scope-a"))
+            .await
+            .expect("bug: create first sandbox");
+        let second = backend
+            .create_sandbox(&state("scope-b"))
+            .await
+            .expect("bug: create second sandbox");
+
+        backend
+            .write_file(&first, "shared.txt", b"first only\n")
+            .await
+            .expect("bug: write first sandbox");
+        assert!(backend.read_file(&second, "shared.txt").await.is_err());
+        assert!(!backend.file_exists(&second, "shared.txt").await);
+        backend
+            .create_file(&second, "shared.txt", b"second only\n")
+            .await
+            .expect("bug: create independent second file");
+        assert_eq!(
+            backend
+                .read_file(&second, "shared.txt")
+                .await
+                .expect("bug: read second sandbox"),
+            b"second only\n"
+        );
+        assert!(
+            !backend
+                .grep(&second, "first only", ".", None)
+                .await
+                .expect("bug: grep second sandbox")
+                .contains("first only")
+        );
+        assert!(
+            backend
+                .write_file(&first, "/absolute.txt", b"no")
+                .await
+                .is_err()
+        );
+
+        let first_changes = backend
+            .diff_files(&first, &state("scope-a"))
+            .await
+            .expect("bug: diff first sandbox");
+        let second_changes = backend
+            .diff_files(&second, &state("scope-b"))
+            .await
+            .expect("bug: diff second sandbox");
+        assert_eq!(first_changes.len(), 1);
+        assert_eq!(first_changes[0].new_contents, "first only\n");
+        assert_eq!(second_changes.len(), 1);
+        assert_eq!(second_changes[0].new_contents, "second only\n");
     }
 
     #[tokio::test]

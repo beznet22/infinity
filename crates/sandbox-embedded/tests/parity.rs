@@ -67,10 +67,10 @@ fn the_backend_declares_that_it_cannot_spawn() {
     assert!(!EmbeddedBackend::new(fs).supports_spawn());
 }
 
-/// A sandbox is created keyed by thread, and cleaned up again — the lifecycle
-/// `sandbox-local` provides with a jj workspace, expressed as a directory.
+/// A sandbox is created keyed by thread and survives ordinary cleanup — the
+/// cached-workspace lifecycle `sandbox-local` provides, expressed as a directory.
 #[tokio::test]
-async fn a_sandbox_is_created_and_cleaned_up() {
+async fn a_sandbox_survives_ordinary_cleanup_and_is_removed_permanently() {
     use sandbox_core::sandbox::SandboxBackend as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -88,7 +88,18 @@ async fn a_sandbox_is_created_and_cleaned_up() {
     assert!(fs.is_dir(&root), "create_sandbox must make the directory");
 
     backend.cleanup_sandbox(&path).await.expect("cleanup");
-    assert!(!fs.exists(&root), "cleanup must remove the directory");
+    assert!(
+        fs.is_dir(&root),
+        "ordinary cleanup must preserve the cached workspace"
+    );
+    backend
+        .cleanup_sandbox_permanently(&sandbox_core::ThreadId::from("t".to_owned()))
+        .await
+        .expect("permanent cleanup");
+    assert!(
+        !fs.exists(&root),
+        "permanent cleanup must remove the directory"
+    );
 }
 
 /// State written by one store is readable by another over the same filesystem —

@@ -91,8 +91,9 @@ impl Sandbox {
 
     /// Write a file into the sandbox the server is reading from.
     pub fn write(&self, path: &str, contents: &[u8]) {
+        let path = format!("{}/{path}", self.group);
         let resolved =
-            sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, path).expect("resolve path");
+            sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, &path).expect("resolve path");
         self.backend.fs().write(&resolved, contents).expect("write");
     }
 

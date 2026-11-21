@@ -559,20 +559,36 @@ async fn backend_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
         "init_direct",
     )?;
     backend.cleanup_sandbox(&sandbox).await.map_err(error)?;
-    require(!fs.exists(&at("backend-thread")?), "cleanup_sandbox")?;
+    require(
+        backend
+            .read_file(&sandbox, "backend.txt")
+            .await
+            .map_err(error)?
+            == b"needle\n",
+        "ordinary cleanup discarded the cached workspace",
+    )?;
+    backend
+        .cleanup_sandbox_permanently(&ThreadId::from("backend-thread".to_owned()))
+        .await
+        .map_err(error)?;
+    require(
+        !fs.exists(&at("backend-thread")?),
+        "permanent cleanup left the sandbox behind",
+    )?;
     let permanent = backend
         .create_sandbox(&repo_state("backend-permanent"))
         .await
         .map_err(error)?;
+    let permanent_path = Path::new(&permanent);
     backend
         .cleanup_sandbox_permanently(&ThreadId::from("backend-permanent".to_owned()))
         .await
         .map_err(error)?;
     require(
-        !Path::new(&permanent).exists() && !fs.exists(&at("backend-permanent")?),
-        "permanent cleanup",
+        !permanent_path.exists() && !fs.exists(&at("backend-permanent")?),
+        "second permanent cleanup",
     )?;
-    Ok("capabilities, file tools, lifecycle, diff/search, direct mode, and explicit push/squash refusal".to_owned())
+    Ok("capabilities, scoped file tools, cached lifecycle, diff/search, direct mode, and explicit push/squash refusal".to_owned())
 }
 
 #[cfg(target_family = "wasm")]
