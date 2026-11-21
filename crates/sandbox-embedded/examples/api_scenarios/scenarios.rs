@@ -103,10 +103,8 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
         let output = executor.run(ExecRequest::new(["cat", "a.txt"]).with_cwd("executor/nested")).await.map_err(error)?;
         require(output.success() && output.stdout == b"alpha\nbeta\n", output.stderr_text())?;
         require(executor.run(ExecRequest::new(["cat"]).with_stdin("ignored")).await.is_err(), "stdin was not refused")?;
-        match executor.run(ExecRequest::new(["echo", "x"]).with_env("KEY", "VALUE")).await {
-            Err(_) => {}
-            Ok(output) => require(!output.success() && output.stderr_text().contains("no environment"), "environment was not refused")?,
-        }
+        require(executor.run(ExecRequest::new(["echo", "x"]).with_env("KEY", "VALUE")).await.is_err(), "environment was not refused")?;
+        require(executor.run(ExecRequest::new(["echo", "x"]).with_cwd("missing")).await.is_err(), "missing cwd was not refused")?;
         require(executor.read_file("../../etc/passwd").await.is_err(), "executor path escape")?;
         let segments = executor.read_segments("executor/nested/a.txt").map_err(error)?;
         require(matches!(&segments[0], DisplaySegment::Text(value) if value == "alpha\nbeta\n"), "executor text segments")?;

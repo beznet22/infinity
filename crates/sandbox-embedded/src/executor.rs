@@ -91,6 +91,37 @@ impl SandboxExecutor for EmbeddedExecutor {
                 "empty argv: no program to run".to_owned(),
             ));
         }
+        if request.argv[0].is_empty() {
+            return Err(SandboxError::CommandError(
+                "empty program name in argv".to_owned(),
+            ));
+        }
+        if request.argv.iter().any(|word| word.contains('\0')) {
+            return Err(SandboxError::CommandError(
+                "argv must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if request.stdin.is_some() {
+            return Err(SandboxError::CommandError(
+                "the embedded sandbox has no stdin stream; pass a file instead".to_owned(),
+            ));
+        }
+        if !request.env.is_empty() {
+            return Err(SandboxError::CommandError(
+                "the embedded sandbox has no environment variables".to_owned(),
+            ));
+        }
+
+        let start = match request.cwd.as_deref() {
+            Some(dir) => resolve(&self.cwd, dir)?,
+            None => resolve(&self.cwd, ".")?,
+        };
+        if !self.fs.is_dir(&start) {
+            return Err(SandboxError::CommandError(format!(
+                "working directory is not a directory: {}",
+                start.as_virtual()
+            )));
+        }
 
         // `ExecRequest::argv` is already split ("no shell wrapping"), so the
         // line is rebuilt with POSIX quoting to survive `shell-words` parsing
@@ -102,29 +133,8 @@ impl SandboxExecutor for EmbeddedExecutor {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let start = request.cwd.as_deref().map_or_else(
-            || Ok(self.cwd.clone()),
-            |dir| resolve(&self.cwd, dir).map(|path| path.as_virtual()),
-        )?;
-
-        let mut shell = Shell::with_cwd(self.fs.as_ref(), start);
-        let mut output = shell.run(&line);
-
-        // `ExecRequest::stdin` has no pipeline to feed here: the dispatcher
-        // reads files, not a stream. Feeding it would mean inventing a
-        // per-command stdin contract the shell does not have, so a caller that
-        // supplies stdin gets a stated error rather than silence.
-        if request.stdin.is_some() {
-            return Err(SandboxError::CommandError(
-                "the embedded sandbox has no stdin stream; pass a file instead".to_owned(),
-            ));
-        }
-
-        if !request.env.is_empty() {
-            output = crate::dispatch::CommandOutput::fail(
-                "the embedded sandbox has no environment variables".to_owned(),
-            );
-        }
+        let mut shell = Shell::with_cwd(self.fs.as_ref(), start.as_virtual());
+        let output = shell.run(&line);
 
         Ok(ExecOutput {
             status: output.status,
@@ -208,6 +218,40 @@ mod tests {
             .run(ExecRequest::new(["cat"]).with_stdin("input"))
             .await;
         assert!(error.is_err(), "stdin must not be silently dropped");
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_have_no_side_effects() {
+        let (executor, _dir) = executor();
+        let stdin = executor
+            .run(ExecRequest::new(["touch", "stdin-side-effect"]).with_stdin("input"))
+            .await;
+        assert!(matches!(stdin, Err(SandboxError::CommandError(_))));
+        assert!(
+            !executor
+                .fs()
+                .exists(&crate::fs::tests_support::at("stdin-side-effect"))
+        );
+
+        let env = executor
+            .run(ExecRequest::new(["touch", "env-side-effect"]).with_env("KEY", "VALUE"))
+            .await;
+        assert!(matches!(env, Err(SandboxError::CommandError(_))));
+        assert!(
+            !executor
+                .fs()
+                .exists(&crate::fs::tests_support::at("env-side-effect"))
+        );
+
+        let cwd = executor
+            .run(ExecRequest::new(["touch", "cwd-side-effect"]).with_cwd("missing"))
+            .await;
+        assert!(matches!(cwd, Err(SandboxError::CommandError(_))));
+        assert!(
+            !executor
+                .fs()
+                .exists(&crate::fs::tests_support::at("cwd-side-effect"))
+        );
     }
 
     #[tokio::test]
