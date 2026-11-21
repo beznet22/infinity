@@ -30,6 +30,10 @@ pub use state_store::IndexedDbStateStore;
 
 #[cfg(target_family = "wasm")]
 pub mod browser;
+#[cfg(target_family = "wasm")]
+pub mod sandbox;
+#[cfg(target_family = "wasm")]
+pub use sandbox::BrowserSandbox;
 
 pub use timer::{SliceTimer, browser_timer};
 
@@ -43,7 +47,7 @@ pub use timer::{SliceTimer, browser_timer};
 /// no caller could assert on and which was out of date the moment
 /// `crates/sandbox-embedded` existed.
 pub fn sandbox_backend() -> &'static str {
-    "embedded"
+    sandbox_embedded::BACKEND_ID
 }
 
 #[cfg(test)]

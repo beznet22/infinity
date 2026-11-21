@@ -10,10 +10,16 @@ license = "Apache-2.0"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+js = ["sandbox-embedded/js"]
+
 [dependencies]
 rap-client = { path = "../rap-client", version = "^0.2.0" }
 infinity-agent-core = { path = "../infinity-agent-core", version = "^0.2.0" }
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0" }
+sandbox-core = { path = "../sandbox-core", version = "^0.2.0", default-features = false }
+sandbox-embedded = { path = "../sandbox-embedded", version = "^0.2.0", default-features = false }
 rap-protocol = { path = "../rap-protocol", version = "^0.2.0" }
 serde = { workspace = true }
 thiserror = { workspace = true }

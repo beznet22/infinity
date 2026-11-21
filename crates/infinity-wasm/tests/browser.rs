@@ -22,10 +22,77 @@
 use std::time::Duration;
 
 use infinity_agent_core::traits::{ConversationStore, StateStore};
-use infinity_wasm::{IndexedDbConversationStore, IndexedDbStateStore, SliceTimer, browser_timer};
+use infinity_wasm::{
+    BrowserSandbox, IndexedDbConversationStore, IndexedDbStateStore, SliceTimer, browser_timer,
+};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+/// The browser host exposes and persists the embedded sandbox end to end.
+#[wasm_bindgen_test]
+async fn the_browser_host_runs_and_persists_a_sandbox() {
+    let workspace = format!("audit-sandbox-{}", js_sys::Date::now() as u64);
+    let sandbox = BrowserSandbox::open(workspace.clone())
+        .await
+        .expect("open browser sandbox");
+
+    let capabilities: serde_json::Value =
+        serde_wasm_bindgen::from_value(sandbox.capabilities().expect("capabilities"))
+            .expect("decode capabilities");
+    assert_eq!(capabilities["backend"], "embedded");
+    assert_eq!(capabilities["has_code_runtime"], false);
+    assert!(
+        capabilities["supported_commands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command == "cat"))
+    );
+
+    let output = sandbox
+        .run_argv(vec!["echo".to_owned(), "hello".to_owned()])
+        .await
+        .expect("run argv");
+    assert!(output.success());
+    assert_eq!(output.stdout_text(), "hello\n");
+
+    sandbox
+        .write_file("note.txt".to_owned(), b"persisted".to_vec())
+        .await
+        .expect("write note");
+    assert_eq!(
+        sandbox
+            .read_file("note.txt".to_owned())
+            .await
+            .expect("read note"),
+        b"persisted"
+    );
+    let commit: serde_json::Value =
+        serde_wasm_bindgen::from_value(sandbox.persist().await.expect("persist"))
+            .expect("decode commit");
+    assert_eq!(commit["generation"], 1);
+    assert_eq!(commit["written_files"], 1);
+    drop(sandbox);
+
+    let reopened = BrowserSandbox::open(workspace.clone())
+        .await
+        .expect("reopen browser sandbox");
+    assert_eq!(
+        reopened
+            .read_file("note.txt".to_owned())
+            .await
+            .expect("read persisted note"),
+        b"persisted"
+    );
+    reopened.clear().await.expect("clear workspace");
+    assert!(
+        BrowserSandbox::open(workspace)
+            .await
+            .expect("open cleared workspace")
+            .read_file("note.txt".to_owned())
+            .await
+            .is_err()
+    );
+}
 
 /// The `wasmtimer` branch actually sleeps.
 ///

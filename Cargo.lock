@@ -3609,6 +3609,8 @@ dependencies = [
  "rap-client",
  "rap-protocol",
  "reqwest",
+ "sandbox-core",
+ "sandbox-embedded",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
