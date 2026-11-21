@@ -22,6 +22,17 @@ pub struct Sandbox {
     rx: tokio::sync::mpsc::UnboundedReceiver<RapCallback>,
     group: String,
     backend: Arc<EmbeddedBackend>,
+    _tracker: sandbox_core::server::TaskTracker,
+    server_task: tokio::task::JoinHandle<()>,
+    callback_task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.server_task.abort();
+        self.callback_task.abort();
+    }
 }
 
 impl Sandbox {
@@ -57,7 +68,7 @@ impl Sandbox {
             .await
             .expect("put repo state");
 
-        let (app, _tracker) = build_router(
+        let (app, tracker) = build_router(
             EmbeddedBackendRef(Arc::clone(&backend)),
             metadata,
             PlainCallbackClient::new(),
@@ -69,16 +80,26 @@ impl Sandbox {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("bug: RAP test server");
         });
 
-        let (callback_url, rx) = rap_client::callback_server::start_callback_channel()
-            .await
-            .expect("callback channel");
-
-        // Keep the temp dir alive for the whole test.
-        std::mem::forget(dir);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (callback_listener, callback_url) =
+            rap_client::callback_server::bind_callback_listener()
+                .await
+                .expect("bug: bind callback listener");
+        let callback_task = rap_client::callback_server::start_callback_server_on(
+            callback_listener,
+            move |callback| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(callback).expect("bug: callback channel closed");
+                }
+            },
+        );
 
         Self {
             server_url: format!("http://127.0.0.1:{port}"),
@@ -86,6 +107,10 @@ impl Sandbox {
             rx,
             group,
             backend,
+            _tracker: tracker,
+            server_task,
+            callback_task,
+            _dir: dir,
         }
     }
 
