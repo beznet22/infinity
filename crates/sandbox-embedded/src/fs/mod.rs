@@ -205,7 +205,7 @@ pub use native::CapFs;
 #[cfg(target_family = "wasm")]
 mod wasm;
 #[cfg(target_family = "wasm")]
-pub use wasm::MemoryFs;
+pub use wasm::{DirtyState, MemoryFileMeta, MemoryFs, MemoryMetadata};
 
 #[cfg(not(target_family = "wasm"))]
 mod native {

@@ -16,6 +16,8 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 struct MemoryState {
     files: BTreeMap<String, Vec<u8>>,
     directories: BTreeSet<String>,
+    dirty_files: BTreeSet<String>,
+    deleted_files: BTreeSet<String>,
 }
 
 impl MemoryState {
@@ -23,8 +25,36 @@ impl MemoryState {
         Self {
             files: BTreeMap::new(),
             directories: BTreeSet::from([String::new()]),
+            dirty_files: BTreeSet::new(),
+            deleted_files: BTreeSet::new(),
         }
     }
+
+    fn mark_written(&mut self, key: String) {
+        self.deleted_files.remove(&key);
+        self.dirty_files.insert(key);
+    }
+}
+
+/// Paths changed since the last successful persistence commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirtyState {
+    pub files: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+/// File metadata available without reading contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFileMeta {
+    pub path: String,
+    pub size: u64,
+}
+
+/// A byte-free view of the current memory tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryMetadata {
+    pub files: Vec<MemoryFileMeta>,
+    pub directories: Vec<String>,
 }
 
 /// An in-memory sandbox for the browser.
@@ -52,9 +82,52 @@ impl MemoryFs {
             .map_err(|_| SandboxError::Other("memory filesystem lock is poisoned".to_owned()))
     }
 
+    /// Changed paths since the last successful commit.
+    pub fn dirty_state(&self) -> Result<DirtyState, SandboxError> {
+        let state = self.read_state()?;
+        Ok(DirtyState {
+            files: state.dirty_files.iter().cloned().collect(),
+            deleted: state.deleted_files.iter().cloned().collect(),
+        })
+    }
+
+    /// Mark every currently changed path as persisted.
+    pub fn mark_clean(&self) -> Result<(), SandboxError> {
+        let mut state = self.write_state()?;
+        state.dirty_files.clear();
+        state.deleted_files.clear();
+        Ok(())
+    }
+
+    /// List current paths and sizes without reading file contents.
+    pub fn metadata(&self) -> Result<MemoryMetadata, SandboxError> {
+        let state = self.read_state()?;
+        Ok(MemoryMetadata {
+            files: state
+                .files
+                .iter()
+                .filter(|(path, _)| !path.is_empty())
+                .map(|(path, bytes)| MemoryFileMeta {
+                    path: (*path).clone(),
+                    size: bytes.len() as u64,
+                })
+                .collect(),
+            directories: state
+                .directories
+                .iter()
+                .filter(|path| !path.is_empty())
+                .cloned()
+                .collect(),
+        })
+    }
+
     /// Replace the whole tree from a snapshot.
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), SandboxError> {
         let mut staged = MemoryState::new();
+        for directory in &snapshot.directories {
+            let path = super::resolve(SANDBOX_ROOT, directory)?;
+            create_directory(&mut staged, &key(&path))?;
+        }
         for file in &snapshot.files {
             let relative = file.path.trim_start_matches('/');
             let path = super::resolve(SANDBOX_ROOT, relative)?;
@@ -97,7 +170,8 @@ impl SandboxFs for MemoryFs {
             return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
         }
         create_parents(&mut state, &key)?;
-        state.files.insert(key, contents.to_vec());
+        state.files.insert(key.clone(), contents.to_vec());
+        state.mark_written(key);
         Ok(())
     }
 
@@ -111,7 +185,8 @@ impl SandboxFs for MemoryFs {
             )));
         }
         create_parents(&mut state, &key)?;
-        state.files.insert(key, contents.to_vec());
+        state.files.insert(key.clone(), contents.to_vec());
+        state.mark_written(key);
         Ok(())
     }
 
@@ -121,11 +196,12 @@ impl SandboxFs for MemoryFs {
         if state.directories.contains(&key) {
             return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
         }
-        state
-            .files
-            .remove(&key)
-            .map(|_| ())
-            .ok_or_else(|| io(ErrorKind::NotFound, format!("file not found: {key}")))
+        if state.files.remove(&key).is_none() {
+            return Err(io(ErrorKind::NotFound, format!("file not found: {key}")));
+        }
+        state.dirty_files.remove(&key);
+        state.deleted_files.insert(key);
+        Ok(())
     }
 
     fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
@@ -137,10 +213,20 @@ impl SandboxFs for MemoryFs {
                 format!("directory not found: {key}"),
             ));
         }
+        let removed: Vec<String> = state
+            .files
+            .keys()
+            .filter(|candidate| within(candidate, &key))
+            .cloned()
+            .collect();
         state.files.retain(|candidate, _| !within(candidate, &key));
         state
             .directories
             .retain(|candidate| candidate.is_empty() || !within(candidate, &key));
+        for path in removed {
+            state.dirty_files.remove(&path);
+            state.deleted_files.insert(path);
+        }
         Ok(())
     }
 
@@ -219,7 +305,10 @@ impl SandboxFs for MemoryFs {
             .files
             .remove(&source)
             .ok_or_else(|| io(ErrorKind::NotFound, format!("file not found: {source}")))?;
-        state.files.insert(destination, bytes);
+        state.files.insert(destination.clone(), bytes);
+        state.dirty_files.remove(&source);
+        state.deleted_files.insert(source);
+        state.mark_written(destination);
         Ok(())
     }
 

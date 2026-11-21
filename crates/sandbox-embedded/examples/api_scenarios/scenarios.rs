@@ -136,8 +136,9 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
                     bytes: vec![0, 1, 255],
                 },
             ],
+            directories: vec!["nested".to_owned()],
         };
-        let encoded = original.encode();
+        let encoded = original.encode().map_err(error)?;
         require(
             Snapshot::decode(&encoded).map_err(error)? == original,
             "snapshot round trip",
@@ -163,9 +164,10 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
                 .all(|pair| pair[0].path <= pair[1].path),
             "capture is not sorted",
         )?;
+        let recaptured = Snapshot::decode(&captured.encode().map_err(error)?).map_err(error)?;
         require(
-            Snapshot::decode(&captured.encode()).map_err(error)? == captured,
-            "capture round trip",
+            recaptured == captured,
+            format!("capture round trip: captured={captured:?} decoded={recaptured:?}"),
         )?;
         #[cfg(target_family = "wasm")]
         {
@@ -182,6 +184,7 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
                         bytes: b"outside".to_vec(),
                     },
                 ],
+                directories: Vec::new(),
             };
             require(
                 memory.restore(&hostile).is_err(),
@@ -625,14 +628,21 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
         "cleared OPFS state was not empty",
     )?;
     let snapshot = Snapshot::capture(fs.as_ref()).map_err(error)?;
-    sandbox_embedded::opfs::write(&snapshot)
+    let limits = sandbox_embedded::snapshot::SnapshotLimits {
+        chunk_bytes: 4096,
+        ..sandbox_embedded::snapshot::SnapshotLimits::default()
+    };
+    sandbox_embedded::opfs::write_fs(fs.as_ref(), limits)
         .await
         .map_err(error)?;
-    let persisted = sandbox_embedded::opfs::read()
+    let persisted = sandbox_embedded::opfs::read_with_limits(limits)
         .await
         .map_err(error)?
         .ok_or_else(|| "OPFS snapshot missing immediately after write".to_owned())?;
-    require(persisted == snapshot, "OPFS snapshot differs after read")?;
+    require(
+        persisted == snapshot,
+        format!("OPFS snapshot differs after read: persisted={persisted:?} expected={snapshot:?}"),
+    )?;
     let mut restored = sandbox_embedded::fs::MemoryFs::new();
     restored.restore(&persisted).map_err(error)?;
     let bytes = restored.read(&at("persist/restart.txt")?).map_err(error)?;
@@ -640,9 +650,84 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
         bytes == b"survived restart",
         "restored OPFS payload differs",
     )?;
+    sandbox_embedded::opfs::clear().await.map_err(error)?;
+    let incremental = sandbox_embedded::fs::MemoryFs::new();
+    incremental
+        .write(&at("incremental/a.txt")?, b"first")
+        .map_err(error)?;
+    incremental
+        .write(&at("incremental/b.txt")?, b"remove me")
+        .map_err(error)?;
+    incremental
+        .write(&at("incremental/unchanged.txt")?, b"reuse me")
+        .map_err(error)?;
+    incremental
+        .create_dir_all(&at("incremental/empty")?)
+        .map_err(error)?;
+    let first = sandbox_embedded::opfs::write_incremental(&incremental, limits)
+        .await
+        .map_err(error)?;
+    require(
+        first.generation == 1 && first.written_files == 3 && first.reused_files == 0,
+        format!("first incremental commit: {first:?}"),
+    )?;
+    let expected_first = Snapshot::capture(&incremental).map_err(error)?;
+    require(
+        sandbox_embedded::opfs::read_with_limits(limits)
+            .await
+            .map_err(error)?
+            == Some(expected_first),
+        "first incremental snapshot differs",
+    )?;
+
+    incremental
+        .write(&at("incremental/a.txt")?, b"changed")
+        .map_err(error)?;
+    incremental
+        .remove(&at("incremental/b.txt")?)
+        .map_err(error)?;
+    incremental
+        .write(&at("incremental/c.txt")?, b"new")
+        .map_err(error)?;
+    let second = sandbox_embedded::opfs::write_incremental(&incremental, limits)
+        .await
+        .map_err(error)?;
+    require(
+        second.generation == 2
+            && second.written_files == 2
+            && second.reused_files == 1
+            && second.deleted_files == 1,
+        format!("second incremental commit: {second:?}"),
+    )?;
+    let expected_second = Snapshot::capture(&incremental).map_err(error)?;
+    require(
+        sandbox_embedded::opfs::read_with_limits(limits)
+            .await
+            .map_err(error)?
+            == Some(expected_second),
+        "second incremental snapshot differs",
+    )?;
+    require(
+        incremental.dirty_state().map_err(error)?.files.is_empty(),
+        "successful incremental commit left dirty files",
+    )?;
+    sandbox_embedded::opfs::clear().await.map_err(error)?;
+    require(
+        sandbox_embedded::opfs::read_with_limits(limits)
+            .await
+            .map_err(error)?
+            .is_none(),
+        "clear left an incremental snapshot behind",
+    )?;
+    sandbox_embedded::opfs::write_fs(fs.as_ref(), limits)
+        .await
+        .map_err(error)?;
+
     Ok(format!(
-        "clear/read/write/read/restore passed in the worker; {} files persisted for reload",
-        persisted.len()
+        "streamed and incremental persistence passed in the worker; {} legacy files and generations {}→{}",
+        persisted.len(),
+        first.generation,
+        second.generation
     ))
 }
 

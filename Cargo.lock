@@ -5658,6 +5658,7 @@ dependencies = [
  "boa_engine",
  "cap-std",
  "cap-std-ext",
+ "crc32fast",
  "flate2",
  "getrandom 0.4.2",
  "gix-actor",
