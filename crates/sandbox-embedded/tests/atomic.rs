@@ -85,6 +85,49 @@ fn concurrent_appends_do_not_lose_payloads() {
 }
 
 #[test]
+fn concurrent_mktemp_calls_never_share_a_name() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("bug: mktemp fixture");
+    let fs: Arc<dyn SandboxFs> =
+        Arc::new(sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: open mktemp sandbox"));
+    let root = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, ".")
+        .expect("bug: resolve mktemp root");
+    let barrier = Arc::new(Barrier::new(8));
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let fs = Arc::clone(&fs);
+        let root = root.clone();
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut created = Vec::new();
+            for _ in 0..25 {
+                created.push(
+                    sandbox_embedded::commands::files::mktemp(fs.as_ref(), &root, "race", false)
+                        .expect("bug: mktemp failed"),
+                );
+            }
+            created
+        }));
+    }
+    let mut all = Vec::new();
+    for thread in threads {
+        all.extend(thread.join().expect("bug: mktemp thread panicked"));
+    }
+    let unique: BTreeSet<&String> = all.iter().collect();
+    assert_eq!(all.len(), unique.len(), "mktemp returned duplicate names");
+    assert!(
+        all.iter().all(|path| {
+            sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, path)
+                .is_ok_and(|path| fs.exists(&path))
+        }),
+        "a returned temporary path does not exist"
+    );
+}
+
+#[test]
 fn native_write_limit_child() {
     let Ok(root) = std::env::var("SANDBOX_ATOMIC_CHILD_ROOT") else {
         return;

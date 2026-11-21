@@ -140,15 +140,14 @@ pub fn mktemp(
     for attempt in 0..10_000u32 {
         let name = format!("{prefix}{attempt:04}");
         let candidate = crate::fs::resolve(&dir.as_virtual(), &name)?;
-        if fs.exists(&candidate) {
-            continue;
-        }
-        if directory {
-            fs.create_dir_all(&candidate)?;
+        let created = if directory {
+            fs.try_create_dir(&candidate)?
         } else {
-            fs.write(&candidate, b"")?;
+            fs.try_create(&candidate, b"")?
+        };
+        if created {
+            return Ok(candidate.as_virtual());
         }
-        return Ok(candidate.as_virtual());
     }
     Err(SandboxError::Other(
         "mktemp: could not find a free name".to_owned(),

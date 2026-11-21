@@ -17,13 +17,27 @@ pub enum Redirect {
     Append(SandboxPath),
 }
 
-/// Split on a separator that is not inside single or double quotes.
-pub fn split_top_level(input: &str, separator: char) -> Vec<String> {
+/// Split on a separator that is not quoted or backslash-escaped.
+pub fn split_top_level(
+    input: &str,
+    separator: char,
+) -> Result<Vec<String>, sandbox_core::error::SandboxError> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
         match quote {
             Some(open) if ch == open => {
                 quote = None;
@@ -35,68 +49,100 @@ pub fn split_top_level(input: &str, separator: char) -> Vec<String> {
                 current.push(ch);
             }
             None if ch == separator => {
-                // `&&` is two separators; consume the pair so it is one split.
-                if separator == '&' && chars.peek() == Some(&'&') {
-                    chars.next();
+                if separator == '&' {
+                    if chars.next() != Some('&') {
+                        return Err(sandbox_core::error::SandboxError::Other(
+                            "shell: single `&` is not supported; use `&&`".to_owned(),
+                        ));
+                    }
+                } else if separator == '|' && chars.peek() == Some(&'|') {
+                    return Err(sandbox_core::error::SandboxError::Other(
+                        "shell: `||` is not supported".to_owned(),
+                    ));
                 }
-                parts.push(current.clone());
-                current.clear();
+                parts.push(std::mem::take(&mut current));
             }
             None => current.push(ch),
         }
     }
+    if escaped {
+        return Err(sandbox_core::error::SandboxError::Other(
+            "shell: trailing backslash".to_owned(),
+        ));
+    }
+    if quote.is_some() {
+        return Err(sandbox_core::error::SandboxError::Other(
+            "shell: unterminated quote".to_owned(),
+        ));
+    }
     parts.push(current);
-    parts
+    Ok(parts)
 }
 
 /// Pull a trailing `>` or `>>` target off a stage.
 ///
-/// Returns the command with the redirect removed. A target that cannot be
-/// resolved inside the sandbox is left in the command text, so it fails as an
-/// ordinary argument error rather than being silently dropped.
-pub fn extract_redirect(cwd: &str, stage: &str) -> (String, Redirect) {
+/// Quoted or escaped `>` characters are data. A malformed, multi-word, or
+/// escaping target is a typed error rather than an ordinary argument.
+pub fn extract_redirect(
+    cwd: &str,
+    stage: &str,
+) -> Result<(String, Redirect), sandbox_core::error::SandboxError> {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let bytes: Vec<(usize, char)> = stage.char_indices().collect();
-    let mut index = None;
-    let mut append = false;
-    for (position, (offset, ch)) in bytes.iter().enumerate() {
+    let mut found = None;
+    for (index, (offset, ch)) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if *ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
         match quote {
             Some(open) if *ch == open => quote = None,
             Some(_) => {}
             None if *ch == '\'' || *ch == '"' => quote = Some(*ch),
             None if *ch == '>' => {
-                // The first unquoted `>` starts the redirect; `>>` is one
-                // operator, not two, so stop looking once it is found.
-                index = Some((position, *offset));
-                append = bytes
-                    .get(position + 1)
-                    .is_some_and(|(_, next)| *next == '>');
+                let append = bytes.get(index + 1).is_some_and(|(_, next)| *next == '>');
+                found = Some((*offset, ch.len_utf8(), append));
                 break;
             }
             None => {}
         }
     }
 
-    let Some((position, offset)) = index else {
-        return (stage.to_owned(), Redirect::None);
+    let Some((operator_offset, operator_len, append)) = found else {
+        return Ok((stage.to_owned(), Redirect::None));
     };
-    let skip = if append { 2 } else { 1 };
-    let command = stage[..offset].trim().to_owned();
-    let target: String = bytes[position + skip..]
-        .iter()
-        .map(|(_, ch)| *ch)
-        .collect::<String>()
-        .trim()
-        .to_owned();
-
-    if target.is_empty() {
-        return (command, Redirect::None);
+    let command = stage[..operator_offset].trim().to_owned();
+    let target_start = operator_offset + operator_len + usize::from(append);
+    let target = &stage[target_start..];
+    if target.trim().is_empty() {
+        return Err(sandbox_core::error::SandboxError::Other(
+            "shell: redirect is missing a target".to_owned(),
+        ));
     }
-    match resolve(cwd, &target) {
-        Ok(path) if append => (command, Redirect::Append(path)),
-        Ok(path) => (command, Redirect::Truncate(path)),
-        Err(_) => (stage.to_owned(), Redirect::None),
-    }
+    let words = shell_words::split(target).map_err(|error| {
+        sandbox_core::error::SandboxError::Other(format!(
+            "shell: cannot parse redirect target: {error}"
+        ))
+    })?;
+    let [target] = words.as_slice() else {
+        return Err(sandbox_core::error::SandboxError::Other(
+            "shell: redirect target must be exactly one word".to_owned(),
+        ));
+    };
+    let path = resolve(cwd, target)?;
+    Ok((
+        command,
+        if append {
+            Redirect::Append(path)
+        } else {
+            Redirect::Truncate(path)
+        },
+    ))
 }
 
 /// One option a command accepts.
@@ -208,22 +254,47 @@ mod tests {
 
     #[test]
     fn a_pipe_outside_quotes_splits_stages() {
-        assert_eq!(split_top_level("a | b | c", '|'), vec!["a ", " b ", " c"]);
+        assert_eq!(
+            split_top_level("a | b | c", '|').expect("split"),
+            vec!["a ", " b ", " c"]
+        );
     }
 
     #[test]
     fn a_pipe_inside_quotes_does_not_split() {
-        assert_eq!(split_top_level("echo 'a|b'", '|'), vec!["echo 'a|b'"]);
+        assert_eq!(
+            split_top_level("echo 'a|b'", '|').expect("split"),
+            vec!["echo 'a|b'"]
+        );
+    }
+
+    #[test]
+    fn escaped_operators_are_data_and_single_ampersand_is_refused() {
+        assert_eq!(
+            split_top_level(r"echo a\|b", '|').expect("escaped pipe"),
+            vec![r"echo a\|b"]
+        );
+        assert_eq!(
+            split_top_level(r#"echo "a\|b""#, '|').expect("quoted pipe"),
+            vec![r#"echo "a\|b""#]
+        );
+        assert!(split_top_level("a & b", '&').is_err());
+        assert!(split_top_level("a || b", '|').is_err());
+        assert!(split_top_level("echo 'unterminated", '|').is_err());
     }
 
     #[test]
     fn a_double_ampersand_is_one_split() {
-        assert_eq!(split_top_level("a && b", '&'), vec!["a ", " b"]);
+        assert_eq!(
+            split_top_level("a && b", '&').expect("split"),
+            vec!["a ", " b"]
+        );
     }
 
     #[test]
     fn a_redirect_target_is_pulled_off_and_resolved() {
-        let (command, redirect) = extract_redirect("/workspace", "echo hi > notes.txt");
+        let (command, redirect) =
+            extract_redirect("/workspace", "echo hi > notes.txt").expect("redirect");
         assert_eq!(command, "echo hi");
         match redirect {
             Redirect::Truncate(path) => assert_eq!(path.as_virtual(), "/workspace/notes.txt"),
@@ -233,21 +304,34 @@ mod tests {
 
     #[test]
     fn an_append_redirect_is_distinguished_from_truncate() {
-        let (_, redirect) = extract_redirect("/workspace", "echo hi >> log.txt");
+        let (_, redirect) = extract_redirect("/workspace", "echo hi >> log.txt").expect("redirect");
         assert!(matches!(redirect, Redirect::Append(_)), "{redirect:?}");
     }
 
     #[test]
     fn a_quoted_greater_than_is_not_a_redirect() {
-        let (command, redirect) = extract_redirect("/workspace", "echo 'a > b'");
+        let (command, redirect) = extract_redirect("/workspace", "echo 'a > b'").expect("redirect");
         assert_eq!(command, "echo 'a > b'");
+        assert_eq!(redirect, Redirect::None);
+        let (command, redirect) = extract_redirect("/workspace", r"echo a\>b").expect("redirect");
+        assert_eq!(command, r"echo a\>b");
         assert_eq!(redirect, Redirect::None);
     }
 
     #[test]
-    fn a_redirect_that_escapes_the_sandbox_is_left_as_an_argument() {
-        let (_, redirect) = extract_redirect("/workspace", "echo hi > ../outside.txt");
-        assert_eq!(redirect, Redirect::None);
+    fn malformed_and_escaping_redirects_are_errors() {
+        assert!(extract_redirect("/workspace", "echo hi > ../outside.txt").is_err());
+        assert!(extract_redirect("/workspace", "echo hi >").is_err());
+        assert!(extract_redirect("/workspace", "echo hi > one two").is_err());
+        let (command, redirect) =
+            extract_redirect("/workspace", "echo hi > 'two words.txt'").expect("redirect");
+        assert_eq!(command, "echo hi");
+        match redirect {
+            Redirect::Truncate(path) => {
+                assert_eq!(path.as_virtual(), "/workspace/two words.txt");
+            }
+            other => panic!("expected Truncate, got {other:?}"),
+        }
     }
 
     #[test]

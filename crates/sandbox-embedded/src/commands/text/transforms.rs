@@ -12,18 +12,47 @@ mod tests {
 
     #[test]
     fn tr_translates_a_character_range() {
-        assert_eq!(tr("hello", "a-z", Some("A-Z")), "HELLO");
+        assert_eq!(tr("hello", "a-z", Some("A-Z")).expect("tr"), "HELLO");
     }
 
     #[test]
     fn tr_deletes_members_of_the_set() {
-        assert_eq!(tr("a1b2c3", "0-9", None), "abc");
+        assert_eq!(tr("a1b2c3", "0-9", None).expect("tr"), "abc");
     }
 
     #[test]
     fn tr_leaves_a_character_with_no_target_alone() {
         // Three source characters, two targets: the third maps to itself.
-        assert_eq!(tr("abc", "abc", Some("xy")), "xyc");
+        assert_eq!(tr("abc", "abc", Some("xy")).expect("tr"), "xyc");
+    }
+
+    #[test]
+    fn tr_refuses_classes_and_supports_escapes() {
+        assert!(
+            tr("abc", "[:alpha:]", None)
+                .expect_err("classes must be refused")
+                .to_string()
+                .contains("character classes")
+        );
+        assert_eq!(
+            tr("a\nb\t", "\\n\\t", Some("  ")).expect("escaped sets"),
+            "a b "
+        );
+        assert!(tr("abc", "a-z", Some("z-a")).is_err());
+    }
+
+    #[test]
+    fn sed_supports_case_insensitive_and_rejects_unknown_flags() {
+        assert_eq!(
+            sed("Apple\n", "s/apple/pear/i", false).expect("sed i"),
+            "pear\n"
+        );
+        assert_eq!(
+            sed("Apple apple\n", "s/apple/pear/gi", false).expect("sed gi"),
+            "pear pear\n"
+        );
+        let error = sed("a\n", "s/a/b/x", false).expect_err("unknown flag");
+        assert!(error.to_string().contains("unsupported"), "{error}");
     }
 
     #[test]
@@ -115,5 +144,18 @@ mod tests {
             awk("a\n", "{x += 1}", None).is_err(),
             "an unsupported action must be refused rather than printing nothing"
         );
+        assert!(awk("1 2\n", "{print $1+$2}", None).is_err());
+        assert!(awk("a\n", "{print value}", None).is_err());
+        assert!(awk("a\n", "{print $1", None).is_err());
+        assert!(awk("a\n", "$0 == \"a\" {print}", None).is_err());
+    }
+
+    #[test]
+    fn awk_prints_quoted_literals_and_rejects_unquoted_comparisons() {
+        assert_eq!(
+            awk("a\n", "{print \"fixed, value\"}", None).expect("awk literal"),
+            "fixed, value\n"
+        );
+        assert!(awk("a\n", "$1 == a {print}", None).is_err());
     }
 }

@@ -66,7 +66,6 @@ impl fmt::Display for SandboxPath {
 /// attempt to leave the sandbox is an error — the same rule
 /// `ProcessSandboxExecutor::resolve` applies, so callers see one vocabulary.
 pub fn resolve(cwd: &str, requested: &str) -> Result<SandboxPath, SandboxError> {
-    let requested = requested.trim();
     if requested.is_empty() {
         return Err(SandboxError::Other("empty path".to_owned()));
     }
@@ -165,13 +164,23 @@ pub trait SandboxFs: Send + Sync {
     /// Append bytes at the current end of a file, creating it if absent.
     fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
 
+    /// Create a file only if absent, returning `false` when it already exists.
+    fn try_create(&self, path: &SandboxPath, contents: &[u8]) -> Result<bool, SandboxError>;
+
+    /// Create a directory only if absent, returning `false` when it already exists.
+    fn try_create_dir(&self, path: &SandboxPath) -> Result<bool, SandboxError>;
+
     /// Create a file, failing if it already exists.
-    ///
-    /// The existence test and the creation must be one operation, so two
-    /// concurrent callers cannot both pass a check — the `O_CREAT|O_EXCL`
-    /// guarantee. A default of `exists()`-then-`write()` would reintroduce the
-    /// TOCTOU race this method exists to avoid, so there is no default.
-    fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
+    fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        if self.try_create(path, contents)? {
+            Ok(())
+        } else {
+            Err(SandboxError::Other(format!(
+                "file already exists: {}. Use edit_file to modify existing files.",
+                path.as_relative()
+            )))
+        }
+    }
 
     /// Remove a file. Directories require [`SandboxFs::remove_dir_all`].
     fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError>;
@@ -360,7 +369,7 @@ mod native {
             Ok(())
         }
 
-        fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        fn try_create(&self, path: &SandboxPath, contents: &[u8]) -> Result<bool, SandboxError> {
             let _transaction = self.write_transaction()?;
             let relative = path.as_relative();
             if let Some(parent) = std::path::Path::new(&relative).parent()
@@ -370,15 +379,13 @@ mod native {
             }
             let mut options = cap_std::fs::OpenOptions::new();
             options.write(true).create_new(true);
-            let mut file = self
-                .dir
-                .open_with(&relative, &options)
-                .map_err(|error| match error.kind() {
-                    std::io::ErrorKind::AlreadyExists => SandboxError::Other(format!(
-                        "file already exists: {relative}. Use edit_file to modify existing files."
-                    )),
-                    _ => SandboxError::Io(error),
-                })?;
+            let mut file = match self.dir.open_with(&relative, &options) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(SandboxError::Io(error)),
+            };
             if let Err(write_error) = file.write_all(contents).and_then(|()| file.flush()) {
                 drop(file);
                 return match self.dir.remove_file(&relative) {
@@ -388,7 +395,22 @@ mod native {
                     ))),
                 };
             }
-            Ok(())
+            Ok(true)
+        }
+
+        fn try_create_dir(&self, path: &SandboxPath) -> Result<bool, SandboxError> {
+            let _transaction = self.write_transaction()?;
+            let relative = path.as_relative();
+            if let Some(parent) = std::path::Path::new(&relative).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.dir.create_dir_all(parent)?;
+            }
+            match self.dir.create_dir(&relative) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(SandboxError::Io(error)),
+            }
         }
 
         fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
@@ -415,10 +437,13 @@ mod native {
             for entry in self.dir.read_dir(path.as_relative())? {
                 let entry = entry?;
                 let metadata = entry.metadata()?;
+                let name = entry.file_name().into_string().map_err(|name| {
+                    SandboxError::Other(format!("filesystem entry is not valid UTF-8: {name:?}"))
+                })?;
                 entries.push(DirEntry {
-                    name: entry.file_name().to_string_lossy().into_owned(),
+                    name,
                     is_dir: metadata.is_dir(),
-                    size: metadata.len(),
+                    size: if metadata.is_dir() { 0 } else { metadata.len() },
                 });
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -564,6 +589,19 @@ mod tests {
                 "an escape attempt must be an error, not a silent clamp: {attempt}"
             );
         }
+    }
+
+    #[test]
+    fn leading_and_trailing_spaces_are_preserved() {
+        let (fs, _dir) = tests_support::memory();
+        let path = resolve("/workspace", " note .txt ").expect("resolve spaced");
+        assert_eq!(path.as_virtual(), "/workspace/ note .txt ");
+        fs.write(&path, b"spaced").expect("write spaced");
+        assert_eq!(
+            fs.read(&path).expect("read spaced"),
+            b"spaced",
+            "a spaced filename must round trip exactly"
+        );
     }
 
     #[test]

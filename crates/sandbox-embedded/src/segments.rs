@@ -83,12 +83,9 @@ pub fn read_segments(_path: &str, bytes: &[u8]) -> Vec<DisplaySegment> {
             media_type: kind.media_type().to_owned(),
         })];
     }
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    if bytes.is_empty() || !text.is_empty() {
-        return vec![DisplaySegment::Text(text)];
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return vec![DisplaySegment::Text(text.to_owned())];
     }
-    // Binary that is not a recognised image: saying so is better than a
-    // replacement-character soup that looks like corruption.
     vec![DisplaySegment::Text(format!(
         "<{} bytes of binary data>",
         bytes.len()
@@ -178,6 +175,21 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_binary_summary_not_replacement_text() {
+        let segments = read_segments("data.bin", &[0xff, 0xfe, 0x00, 0x01]);
+        assert_eq!(segments.len(), 1);
+        match &segments[0] {
+            DisplaySegment::Text(text) => {
+                assert_eq!(text, "<4 bytes of binary data>");
+                assert!(!text.contains('\u{fffd}'));
+            }
+            other => panic!("expected binary text summary, got {other:?}"),
+        }
+        let empty = read_segments("empty", &[]);
+        assert!(matches!(&empty[0], DisplaySegment::Text(text) if text.is_empty()));
     }
 
     #[test]

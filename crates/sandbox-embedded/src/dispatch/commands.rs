@@ -507,11 +507,11 @@ fn tr(args: &[String], stdin: &str, state: &ShellState<'_>) -> Result<String, Sa
     }
     let to = parsed.operands.get(1).map(String::as_str);
     let input = state.input_for(&[], stdin)?;
-    Ok(if delete {
+    if delete {
         text::tr(&input, from, None)
     } else {
         text::tr(&input, from, to)
-    })
+    }
 }
 
 fn cut(args: &[String], stdin: &str, state: &ShellState<'_>) -> Result<String, SandboxError> {

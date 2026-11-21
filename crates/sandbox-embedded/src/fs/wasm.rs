@@ -218,20 +218,29 @@ impl SandboxFs for MemoryFs {
         Ok(())
     }
 
-    fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+    fn try_create(&self, path: &SandboxPath, contents: &[u8]) -> Result<bool, SandboxError> {
         let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if state.files.contains_key(&key) || state.directories.contains(&key) {
-            return Err(SandboxError::Other(format!(
-                "file already exists: {}. Use edit_file to modify existing files.",
-                path.as_relative()
-            )));
+            return Ok(false);
         }
         create_parents(&mut state, &key)?;
         state.files.insert(key.clone(), contents.to_vec());
         state.mark_written(key);
-        Ok(())
+        Ok(true)
+    }
+
+    fn try_create_dir(&self, path: &SandboxPath) -> Result<bool, SandboxError> {
+        let _transaction = self.write_transaction()?;
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if state.files.contains_key(&key) || state.directories.contains(&key) {
+            return Ok(false);
+        }
+        create_parents(&mut state, &key)?;
+        state.directories.insert(key);
+        Ok(true)
     }
 
     fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {

@@ -184,44 +184,78 @@ pub fn cut(
 /// `tr` — the common character-for-character form, `tr set1 set2`.
 ///
 /// Ranges (`a-z`) and the `-d` delete form are supported. This is not a full
-/// `tr`: the `[:alpha:]` classes and repetition are out of scope, and a caller
-/// that needs them gets the whole set passed through unchanged rather than a
-/// silent partial translation.
-pub fn tr(text: &str, from: &str, to: Option<&str>) -> String {
-    let source = expand_ranges(from);
+/// `tr`: ranges, escapes and deletion are supported. Character classes and
+/// repetition are explicitly refused instead of being treated as literals.
+pub fn tr(text: &str, from: &str, to: Option<&str>) -> Result<String, SandboxError> {
+    let source = parse_set(from)?;
     let Some(to) = to else {
-        // Delete form: drop every character in `source`.
-        return text.chars().filter(|ch| !source.contains(ch)).collect();
+        return Ok(text.chars().filter(|ch| !source.contains(ch)).collect());
     };
-    let target = expand_ranges(to);
-    text.chars()
+    let target = parse_set(to)?;
+    Ok(text
+        .chars()
         .map(
             |ch| match source.iter().position(|candidate| *candidate == ch) {
                 Some(index) => target.get(index).copied().unwrap_or(ch),
                 None => ch,
             },
         )
-        .collect()
+        .collect())
 }
 
-/// Expand `a-z` and `0-9` into their members, leaving other characters alone.
-fn expand_ranges(pattern: &str) -> Vec<char> {
+fn parse_set(pattern: &str) -> Result<Vec<char>, SandboxError> {
+    if pattern.is_empty() {
+        return Err(SandboxError::Other("tr: empty character set".to_owned()));
+    }
+    if pattern.contains("[:") || pattern.contains("[=") || pattern.contains("[.") {
+        return Err(SandboxError::Other(
+            "tr: character classes are not supported".to_owned(),
+        ));
+    }
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = Vec::new();
     let mut index = 0;
     while index < chars.len() {
-        if index + 2 < chars.len() && chars[index + 1] == '-' {
-            let (start, end) = (chars[index], chars[index + 2]);
-            if start <= end {
-                out.extend(start..=end);
-                index += 3;
-                continue;
+        let start = tr_char(&chars, &mut index)?;
+        if index < chars.len() && chars[index] == '-' && index + 1 < chars.len() {
+            index += 1;
+            let end = tr_char(&chars, &mut index)?;
+            if start > end {
+                return Err(SandboxError::Other(format!(
+                    "tr: descending range {start}-{end}"
+                )));
             }
+            out.extend(start..=end);
+        } else {
+            out.push(start);
         }
-        out.push(chars[index]);
-        index += 1;
     }
-    out
+    Ok(out)
+}
+
+fn tr_char(chars: &[char], index: &mut usize) -> Result<char, SandboxError> {
+    let Some(ch) = chars.get(*index).copied() else {
+        return Err(SandboxError::Other(
+            "tr: incomplete character set".to_owned(),
+        ));
+    };
+    *index += 1;
+    if ch != '\\' {
+        return Ok(ch);
+    }
+    let Some(escaped) = chars.get(*index).copied() else {
+        return Err(SandboxError::Other("tr: trailing escape".to_owned()));
+    };
+    *index += 1;
+    match escaped {
+        'n' => Ok('\n'),
+        't' => Ok('\t'),
+        'r' => Ok('\r'),
+        '\\' => Ok('\\'),
+        other => Err(SandboxError::Other(format!(
+            "tr: unsupported escape \\{other}"
+        ))),
+    }
 }
 
 /// `sed` — the substitution form, `s/pattern/replacement/[gi]`.
@@ -247,9 +281,18 @@ pub fn sed(input: &str, script: &str, quiet: bool) -> Result<String, SandboxErro
     }
     let (pattern, replacement) = (parts[0], parts[1]);
     let flags = parts.get(2).copied().unwrap_or("");
+    if let Some(unknown) = flags.chars().find(|flag| !matches!(flag, 'g' | 'i')) {
+        return Err(SandboxError::Other(format!(
+            "sed: unsupported substitution flag {unknown}"
+        )));
+    }
     let global = flags.contains('g');
+    let insensitive = flags.contains('i');
 
-    let regex = regex_lite::Regex::new(pattern)
+    let mut builder = regex_lite::RegexBuilder::new(pattern);
+    builder.case_insensitive(insensitive);
+    let regex = builder
+        .build()
         .map_err(|error| SandboxError::Other(format!("sed: bad pattern: {error}")))?;
     let expansion = replacement.replace('&', "$0");
 
@@ -330,20 +373,21 @@ pub fn awk(input: &str, program: &str, separator: Option<char>) -> Result<String
     };
 
     let trimmed = program.trim();
-    // An optional guard before the action: `/re/ {print}` or `$1 == "x" {print}`.
-    let (guard, action) = split_guard(trimmed);
-    let action = action
-        .trim()
-        .trim_start_matches('{')
-        .trim_end_matches('}')
-        .trim();
+    let (guard, action) = split_guard(trimmed)?;
+    let action = action.trim();
 
     let print_args: Vec<&str> = match action.strip_prefix("print") {
-        Some(rest) => rest
-            .split(',')
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .collect(),
+        Some(rest) => {
+            let args = split_print_args(rest)?;
+            for arg in &args {
+                if !valid_print_expression(arg) {
+                    return Err(SandboxError::Other(format!(
+                        "awk: unsupported print expression `{arg}`"
+                    )));
+                }
+            }
+            args
+        }
         None if action.is_empty() => Vec::new(),
         None => {
             return Err(SandboxError::Other(format!(
@@ -391,20 +435,65 @@ pub fn awk(input: &str, program: &str, separator: Option<char>) -> Result<String
     Ok(out)
 }
 
-/// Split `guard { action }` into its two halves when a guard is present.
-fn split_guard(program: &str) -> (Option<&str>, &str) {
-    if !program.contains('{') {
-        // No braces: `awk '{print}'` always has them, so treat the whole thing
-        // as the action for a lenient caller.
-        return (None, program);
-    }
-    match program.split_once('{') {
-        Some((guard, action)) => {
-            let guard = guard.trim();
-            (if guard.is_empty() { None } else { Some(guard) }, action)
+fn split_guard(program: &str) -> Result<(Option<&str>, &str), SandboxError> {
+    let Some(start) = program.find('{') else {
+        if program.contains('}') {
+            return Err(SandboxError::Other(
+                "awk: unmatched closing brace".to_owned(),
+            ));
         }
-        None => (None, program),
+        return Ok((None, program));
+    };
+    if !program.ends_with('}') {
+        return Err(SandboxError::Other(
+            "awk: action must end with a closing brace".to_owned(),
+        ));
     }
+    let guard = program[..start].trim();
+    let action = &program[start + 1..program.len() - 1];
+    if action.contains('{') || action.contains('}') {
+        return Err(SandboxError::Other(
+            "awk: nested braces are not supported".to_owned(),
+        ));
+    }
+    Ok((if guard.is_empty() { None } else { Some(guard) }, action))
+}
+
+fn split_print_args(rest: &str) -> Result<Vec<&str>, SandboxError> {
+    let mut args = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (index, ch) in rest.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                args.push(rest[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return Err(SandboxError::Other(
+            "awk: unterminated string literal".to_owned(),
+        ));
+    }
+    args.push(rest[start..].trim());
+    Ok(args.into_iter().filter(|arg| !arg.is_empty()).collect())
+}
+
+fn valid_print_expression(expression: &str) -> bool {
+    if expression == "$0" {
+        return true;
+    }
+    if let Some(field) = expression.strip_prefix('$') {
+        return field.parse::<usize>().is_ok_and(|index| index > 0);
+    }
+    expression.len() >= 2
+        && expression.starts_with('"')
+        && expression.ends_with('"')
+        && !expression[1..expression.len() - 1].contains('"')
+        && !expression.contains('\\')
 }
 
 /// The forms of guard this `awk` understands.
@@ -420,14 +509,31 @@ fn build_guard(guard: &str) -> Result<Guard, SandboxError> {
         return Ok(Guard::Regex(regex));
     }
     if let Some((left, right)) = guard.split_once("==") {
-        let field = left.trim().trim_start_matches('$');
+        let field = left
+            .trim()
+            .strip_prefix('$')
+            .ok_or_else(|| SandboxError::Other(format!("awk: unsupported guard: {guard}")))?;
         let index: usize = field
             .parse()
             .map_err(|_| SandboxError::Other(format!("awk: unsupported guard: {guard}")))?;
-        return Ok(Guard::FieldEquals(
-            index,
-            right.trim().trim_matches('"').to_owned(),
-        ));
+        if index == 0 {
+            return Err(SandboxError::Other(
+                "awk: field comparisons start at $1".to_owned(),
+            ));
+        }
+        let value = right.trim();
+        if value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
+            return Err(SandboxError::Other(format!(
+                "awk: comparison value must be a quoted string: {guard}"
+            )));
+        }
+        let value = &value[1..value.len() - 1];
+        if value.contains('"') || value.contains('\\') {
+            return Err(SandboxError::Other(format!(
+                "awk: unsupported comparison value: {guard}"
+            )));
+        }
+        return Ok(Guard::FieldEquals(index, value.to_owned()));
     }
     Err(SandboxError::Other(format!(
         "awk: unsupported guard `{guard}`; use /regex/ or $N == \"value\""

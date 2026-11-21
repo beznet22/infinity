@@ -103,7 +103,11 @@ impl<'a> Shell<'a> {
             return CommandOutput::ok(String::new());
         }
         let mut last = CommandOutput::ok(String::new());
-        for segment in parse::split_top_level(line, ';') {
+        let segments = match parse::split_top_level(line, ';') {
+            Ok(segments) => segments,
+            Err(error) => return CommandOutput::fail(error.to_string()),
+        };
+        for segment in segments {
             let segment = segment.trim();
             if segment.is_empty() {
                 continue;
@@ -119,7 +123,11 @@ impl<'a> Shell<'a> {
     /// Run `a && b` chains, stopping at the first failure.
     fn run_and_chain(&mut self, segment: &str) -> CommandOutput {
         let mut last = CommandOutput::ok(String::new());
-        for part in parse::split_top_level(segment, '&') {
+        let parts = match parse::split_top_level(segment, '&') {
+            Ok(parts) => parts,
+            Err(error) => return CommandOutput::fail(error.to_string()),
+        };
+        for part in parts {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -134,26 +142,35 @@ impl<'a> Shell<'a> {
 
     /// Run `a | b`, feeding each stage's stdout to the next as its input.
     fn run_pipeline(&mut self, segment: &str) -> CommandOutput {
-        let stages = parse::split_top_level(segment, '|');
+        let stages = match parse::split_top_level(segment, '|') {
+            Ok(stages) => stages,
+            Err(error) => return CommandOutput::fail(error.to_string()),
+        };
+        let stages: Vec<&str> = stages
+            .iter()
+            .map(|stage| stage.trim())
+            .filter(|stage| !stage.is_empty())
+            .collect();
         let mut stdin = String::new();
         let mut last = CommandOutput::ok(String::new());
-        for stage in stages {
-            let stage = stage.trim();
-            if stage.is_empty() {
-                continue;
-            }
+        for (index, stage) in stages.iter().enumerate() {
             last = self.run_stage(stage, &stdin);
             if !last.success() {
                 return last;
             }
-            stdin = last.stdout.clone();
+            if index + 1 < stages.len() {
+                stdin = std::mem::take(&mut last.stdout);
+            }
         }
         last
     }
 
     /// Parse one stage: redirect, argv, dispatch.
     fn run_stage(&mut self, stage: &str, stdin: &str) -> CommandOutput {
-        let (command, redirect) = parse::extract_redirect(&self.cwd, stage);
+        let (command, redirect) = match parse::extract_redirect(&self.cwd, stage) {
+            Ok(parsed) => parsed,
+            Err(error) => return CommandOutput::fail(error.to_string()),
+        };
         let argv = match shell_words::split(&command) {
             Ok(argv) => argv,
             Err(error) => {
