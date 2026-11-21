@@ -59,6 +59,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"],
 boa_engine = { version = "0.22", default-features = false, optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+boa_engine = { version = "0.22", default-features = false, features = ["jsvalue-enum"], optional = true }
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cap-std = "4"
 
