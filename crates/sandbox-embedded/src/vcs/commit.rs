@@ -49,15 +49,69 @@ pub fn write_tree_for(
         .ok_or_else(|| SandboxError::Other("git: root tree was not written".to_owned()))
 }
 
-/// Write a tree containing only staged relative paths.
-pub fn write_tree_for_selected(
+/// Write a tree containing the exact blobs recorded in the staging index.
+pub fn write_tree_for_staged(
     store: &ObjectStore<'_>,
-    fs: &dyn SandboxFs,
-    root: &SandboxPath,
-    selected: &std::collections::BTreeSet<String>,
+    entries: &std::collections::BTreeMap<String, ObjectId>,
 ) -> Result<ObjectId, SandboxError> {
-    write_tree(store, fs, root, true, "", Some(selected))?
-        .ok_or_else(|| SandboxError::Other("git commit: staged tree is empty".to_owned()))
+    if entries.is_empty() {
+        return Err(SandboxError::Other(
+            "git commit: staged tree is empty".to_owned(),
+        ));
+    }
+    let mut root = StagedTree::default();
+    for (path, id) in entries {
+        root.insert(path, *id)?;
+    }
+    root.write(store)
+}
+
+#[derive(Debug, Default)]
+struct StagedTree {
+    files: std::collections::BTreeMap<String, ObjectId>,
+    directories: std::collections::BTreeMap<String, StagedTree>,
+}
+
+impl StagedTree {
+    fn insert(&mut self, path: &str, id: ObjectId) -> Result<(), SandboxError> {
+        let Some((head, tail)) = path.split_once('/') else {
+            if self.directories.contains_key(path) {
+                return Err(SandboxError::Other(format!(
+                    "git: staged path conflicts with a directory: {path}"
+                )));
+            }
+            self.files.insert(path.to_owned(), id);
+            return Ok(());
+        };
+        if head.is_empty() || tail.is_empty() || self.files.contains_key(head) {
+            return Err(SandboxError::Other(format!(
+                "git: invalid or conflicting staged path: {path}"
+            )));
+        }
+        self.directories
+            .entry(head.to_owned())
+            .or_default()
+            .insert(tail, id)
+    }
+
+    fn write(self, store: &ObjectStore<'_>) -> Result<ObjectId, SandboxError> {
+        let mut entries = Vec::with_capacity(self.files.len() + self.directories.len());
+        for (name, id) in self.files {
+            entries.push(TreeEntry {
+                mode: EntryKind::Blob.into(),
+                name,
+                id,
+            });
+        }
+        for (name, directory) in self.directories {
+            entries.push(TreeEntry {
+                mode: EntryKind::Tree.into(),
+                name,
+                id: directory.write(store)?,
+            });
+        }
+        store.write_tree(entries)
+    }
 }
 
 fn write_tree(

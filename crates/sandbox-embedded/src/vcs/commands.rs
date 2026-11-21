@@ -15,17 +15,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::dispatch::CommandOutput;
 use crate::fs::{SandboxFs, SandboxPath, resolve};
-use crate::vcs::commit::{Signature, write_commit, write_tree_for, write_tree_for_selected};
+use crate::vcs::commit::{Signature, write_commit, write_tree_for, write_tree_for_staged};
 use crate::vcs::objects::{DEFAULT_REF, ObjectStore};
 
 /// `.jj`, relative to the sandbox root.
 pub const JJ_DIR: &str = ".jj";
 /// The jj state file.
 pub const JJ_STATE: &str = ".jj/sandbox-v1.json";
-const GIT_INDEX_STATE: &str = ".git/sandbox-index-v1.json";
+const GIT_INDEX_FILE: &str = ".git/index";
+const LEGACY_GIT_INDEX_FILE: &str = ".git/sandbox-index-v1.json";
+
+#[derive(Debug, Clone, Default)]
+struct StagedIndex {
+    entries: std::collections::BTreeMap<String, gix_hash::ObjectId>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StagedIndex {
+struct LegacyStagedIndex {
     version: u8,
     entries: std::collections::BTreeSet<String>,
 }
@@ -310,8 +316,9 @@ fn add(
             "git add: expected paths or -A".to_owned(),
         ));
     }
+    let mut paths = std::collections::BTreeSet::new();
     if all {
-        index.entries = collect_all(fs, root)?;
+        paths = collect_all(fs, root)?;
     } else {
         for target in targets {
             let path = resolve(cwd, &target)?;
@@ -338,11 +345,28 @@ fn add(
                     .to_owned()
             };
             let mut entries = 0usize;
-            collect_into(fs, &path, &relative, &mut index.entries, 0, &mut entries)?;
+            collect_into(fs, &path, &relative, &mut paths, 0, &mut entries)?;
         }
     }
+    let store = open(root, fs)?;
+    stage_paths(fs, &store, root, paths, &mut index)?;
     save_index(fs, root, &index)?;
     Ok(String::new())
+}
+
+fn stage_paths(
+    fs: &dyn SandboxFs,
+    store: &ObjectStore<'_>,
+    root: &SandboxPath,
+    paths: std::collections::BTreeSet<String>,
+    index: &mut StagedIndex,
+) -> Result<(), SandboxError> {
+    for path in paths {
+        let resolved = resolve(&root.as_virtual(), &path)?;
+        let id = store.write_blob(&fs.read(&resolved)?)?;
+        index.entries.insert(path, id);
+    }
+    Ok(())
 }
 
 fn commit(fs: &dyn SandboxFs, root: &SandboxPath, args: &[String]) -> Result<String, SandboxError> {
@@ -374,22 +398,22 @@ fn commit(fs: &dyn SandboxFs, root: &SandboxPath, args: &[String]) -> Result<Str
 
     let mut staged = load_index(fs, root)?;
     if all {
-        staged.entries = collect_all(fs, root)?;
+        let paths = collect_all(fs, root)?;
+        stage_paths(fs, &store, root, paths, &mut staged)?;
     }
-    let mut existing = std::collections::BTreeSet::new();
-    for path in &staged.entries {
-        let resolved = resolve(&root.as_virtual(), path)?;
-        if fs.exists(&resolved) {
-            existing.insert(path.clone());
+    let paths: Vec<String> = staged.entries.keys().cloned().collect();
+    for path in paths {
+        let resolved = resolve(&root.as_virtual(), &path)?;
+        if !fs.exists(&resolved) {
+            staged.entries.remove(&path);
         }
     }
-    staged.entries = existing;
     if staged.entries.is_empty() {
         return Err(SandboxError::Other(
             "git commit: nothing staged; use git add or git commit -a".to_owned(),
         ));
     }
-    let tree = write_tree_for_selected(&store, fs, root, &staged.entries)?;
+    let tree = write_tree_for_staged(&store, &staged.entries)?;
     let parents: Vec<_> = store.head_commit()?.into_iter().collect();
     let id = write_commit(&store, tree, parents, &message, &Signature::default())?;
     store.set_ref(DEFAULT_REF, id)?;
@@ -398,25 +422,31 @@ fn commit(fs: &dyn SandboxFs, root: &SandboxPath, args: &[String]) -> Result<Str
 }
 
 fn index_path(root: &SandboxPath) -> Result<SandboxPath, SandboxError> {
-    resolve(&root.as_virtual(), GIT_INDEX_STATE)
+    resolve(&root.as_virtual(), GIT_INDEX_FILE)
 }
 
 fn load_index(fs: &dyn SandboxFs, root: &SandboxPath) -> Result<StagedIndex, SandboxError> {
     let path = index_path(root)?;
-    if !fs.exists(&path) {
-        return Ok(StagedIndex {
-            version: 1,
-            entries: Default::default(),
-        });
+    if fs.exists(&path) {
+        return decode_index(&fs.read(&path)?);
     }
-    let index: StagedIndex = serde_json::from_slice(&fs.read(&path)?)
-        .map_err(|error| SandboxError::Other(format!("git: index is corrupt: {error}")))?;
-    if index.version != 1 {
+    let legacy_path = resolve(&root.as_virtual(), LEGACY_GIT_INDEX_FILE)?;
+    if !fs.exists(&legacy_path) {
+        return Ok(StagedIndex::default());
+    }
+    let legacy: LegacyStagedIndex = serde_json::from_slice(&fs.read(&legacy_path)?)
+        .map_err(|error| SandboxError::Other(format!("git: legacy index is corrupt: {error}")))?;
+    if legacy.version != 1 {
         return Err(SandboxError::Other(format!(
-            "git: unsupported index version {}",
-            index.version
+            "git: unsupported legacy index version {}",
+            legacy.version
         )));
     }
+    let store = open(root, fs)?;
+    let mut index = StagedIndex::default();
+    stage_paths(fs, &store, root, legacy.entries, &mut index)?;
+    save_index(fs, root, &index)?;
+    fs.remove(&legacy_path)?;
     Ok(index)
 }
 
@@ -426,9 +456,199 @@ fn save_index(
     index: &StagedIndex,
 ) -> Result<(), SandboxError> {
     let path = index_path(root)?;
-    let bytes = serde_json::to_vec_pretty(index)
-        .map_err(|error| SandboxError::Other(format!("git: cannot encode index: {error}")))?;
+    let bytes = encode_index(fs, root, index)?;
     fs.write(&path, &bytes)
+}
+
+fn encode_index(
+    fs: &dyn SandboxFs,
+    root: &SandboxPath,
+    index: &StagedIndex,
+) -> Result<Vec<u8>, SandboxError> {
+    let count = u32::try_from(index.entries.len())
+        .map_err(|_| SandboxError::Other("git: index has too many entries".to_owned()))?;
+    let mut body = Vec::with_capacity(12 + index.entries.len() * 80 + 20);
+    body.extend_from_slice(b"DIRC");
+    body.extend_from_slice(&2u32.to_be_bytes());
+    body.extend_from_slice(&count.to_be_bytes());
+    for (path, id) in &index.entries {
+        let entry_start = body.len();
+        let name = path.as_bytes();
+        if name.is_empty() || name.len() > 4096 || path.contains('\0') {
+            return Err(SandboxError::Other(format!(
+                "git: invalid index path {path:?}"
+            )));
+        }
+        let resolved = resolve(&root.as_virtual(), path)?;
+        let size = u32::try_from(fs.read(&resolved)?.len()).map_err(|_| {
+            SandboxError::Other(format!("git: {path} exceeds the index size field"))
+        })?;
+        body.extend_from_slice(&[0u8; 16]);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0o100644u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&size.to_be_bytes());
+        body.extend_from_slice(id.as_bytes());
+        let flags = name.len().min(0xFFF) as u16;
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(name);
+        let entry_length = (62 + name.len() + 8) & !7;
+        body.resize(entry_start + entry_length, 0);
+    }
+    let checksum = git_hash(&body);
+    body.extend_from_slice(checksum.as_bytes());
+    Ok(body)
+}
+
+fn decode_index(bytes: &[u8]) -> Result<StagedIndex, SandboxError> {
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err(SandboxError::Other("git: index exceeds 64 MiB".to_owned()));
+    }
+    if bytes.len() < 32 || &bytes[..4] != b"DIRC" {
+        return Err(SandboxError::Other(
+            "git: index has no DIRC header".to_owned(),
+        ));
+    }
+    let version = u32::from_be_bytes(
+        bytes[4..8]
+            .try_into()
+            .map_err(|_| SandboxError::Other("git: truncated index version".to_owned()))?,
+    );
+    if !matches!(version, 2 | 3) {
+        return Err(SandboxError::Other(format!(
+            "git: unsupported index version {version}"
+        )));
+    }
+    let (body, checksum) = bytes.split_at(bytes.len() - 20);
+    if git_hash(body).as_bytes() != checksum {
+        return Err(SandboxError::Other(
+            "git: index checksum mismatch".to_owned(),
+        ));
+    }
+    let count = u32::from_be_bytes(
+        body[8..12]
+            .try_into()
+            .map_err(|_| SandboxError::Other("git: truncated entry count".to_owned()))?,
+    ) as usize;
+    let mut entries = std::collections::BTreeMap::new();
+    let mut offset = 12usize;
+    for _ in 0..count {
+        let start = offset;
+        if start.checked_add(62).is_none_or(|end| end > body.len()) {
+            return Err(SandboxError::Other("git: truncated index entry".to_owned()));
+        }
+        let mode = u32::from_be_bytes(
+            body[start + 24..start + 28]
+                .try_into()
+                .map_err(|_| SandboxError::Other("git: truncated index mode".to_owned()))?,
+        );
+        if mode & 0o170000 != 0o100000 {
+            return Err(SandboxError::Other(format!(
+                "git: unsupported index entry mode {mode:o}"
+            )));
+        }
+        let id = gix_hash::ObjectId::from_bytes_or_panic(&body[start + 40..start + 60]);
+        let flags = u16::from_be_bytes(
+            body[start + 60..start + 62]
+                .try_into()
+                .map_err(|_| SandboxError::Other("git: truncated index flags".to_owned()))?,
+        );
+        if (flags >> 12) & 0x3 != 0 {
+            return Err(SandboxError::Other(
+                "git: unmerged index entries are not supported".to_owned(),
+            ));
+        }
+        let name_length = usize::from(flags & 0x0FFF);
+        let path_start = start + 62;
+        let path_end = if name_length == 0x0FFF {
+            body[path_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .map(|length| path_start + length)
+                .ok_or_else(|| SandboxError::Other("git: unterminated index path".to_owned()))?
+        } else {
+            let end = path_start + name_length;
+            if end >= body.len() || body[end] != 0 {
+                return Err(SandboxError::Other(
+                    "git: unterminated index entry path".to_owned(),
+                ));
+            }
+            end
+        };
+        if path_end >= body.len() {
+            return Err(SandboxError::Other("git: truncated index path".to_owned()));
+        }
+        let path = std::str::from_utf8(&body[path_start..path_end])
+            .map_err(|_| SandboxError::Other("git: index path is not UTF-8".to_owned()))?
+            .to_owned();
+        validate_index_path(&path)?;
+        let entry_length = (62 + path.len() + 8) & !7;
+        offset = start
+            .checked_add(entry_length)
+            .ok_or_else(|| SandboxError::Other("git: index offset overflow".to_owned()))?;
+        if offset > body.len() {
+            return Err(SandboxError::Other(
+                "git: index entry overruns file".to_owned(),
+            ));
+        }
+        if !body[path_end..offset].iter().all(|byte| *byte == 0) {
+            return Err(SandboxError::Other(
+                "git: non-zero index entry padding".to_owned(),
+            ));
+        }
+        if entries.insert(path.clone(), id).is_some() {
+            return Err(SandboxError::Other(format!(
+                "git: duplicate index path {path}"
+            )));
+        }
+    }
+    while offset < body.len() {
+        if body.len() - offset < 8 {
+            return Err(SandboxError::Other(
+                "git: truncated index extension".to_owned(),
+            ));
+        }
+        let size = u32::from_be_bytes(
+            body[offset + 4..offset + 8]
+                .try_into()
+                .map_err(|_| SandboxError::Other("git: truncated extension size".to_owned()))?,
+        ) as usize;
+        offset = offset
+            .checked_add(8)
+            .and_then(|offset| offset.checked_add(size))
+            .ok_or_else(|| SandboxError::Other("git: index extension overflow".to_owned()))?;
+        if offset > body.len() {
+            return Err(SandboxError::Other(
+                "git: index extension overruns file".to_owned(),
+            ));
+        }
+    }
+    Ok(StagedIndex { entries })
+}
+
+fn validate_index_path(path: &str) -> Result<(), SandboxError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(SandboxError::Other(format!(
+            "git: unsafe index path {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn git_hash(bytes: &[u8]) -> gix_hash::ObjectId {
+    use gix_hash::hasher;
+    let mut hasher = hasher(gix_hash::Kind::Sha1);
+    hasher.update(bytes);
+    hasher.try_finalize().expect("sha1 is always available")
 }
 
 fn collect_all(
@@ -813,16 +1033,39 @@ mod tests {
         run_git_at(fs.as_ref(), &["init"]);
         let add = run_git_at(fs.as_ref(), &["add", "a.txt"]);
         assert!(add.success(), "{}", add.stderr);
-        let index: StagedIndex = serde_json::from_slice(
-            &fs.read(&at(".git/sandbox-index-v1.json"))
-                .expect("read index"),
-        )
-        .expect("parse index");
-        assert!(index.entries.contains("a.txt"));
-        assert!(!index.entries.contains("b.txt"));
+        let index = load_index(fs.as_ref(), &at(".")).expect("read index");
+        assert!(index.entries.contains_key("a.txt"));
+        assert!(!index.entries.contains_key("b.txt"));
+        assert!(
+            fs.exists(&at(".git/index")),
+            "git add must write .git/index"
+        );
+        assert!(
+            !fs.exists(&at(".git/sandbox-index-v1.json")),
+            "the private legacy index must not be created"
+        );
 
         let commit = run_git_at(fs.as_ref(), &["commit", "-m", "first"]);
         assert!(commit.success(), "{}", commit.stderr);
+    }
+
+    #[test]
+    fn a_legacy_json_index_is_migrated_to_git_index() {
+        let (fs, _dir) = memory();
+        fs.write(&at("a.txt"), b"a").expect("write");
+        run_git_at(fs.as_ref(), &["init"]);
+        fs.write(
+            &at(".git/sandbox-index-v1.json"),
+            br#"{"version":1,"entries":["a.txt"]}"#,
+        )
+        .expect("write legacy index");
+
+        let commit = run_git_at(fs.as_ref(), &["commit", "-m", "migrated"]);
+        assert!(commit.success(), "{}", commit.stderr);
+        assert!(fs.exists(&at(".git/index")));
+        assert!(!fs.exists(&at(".git/sandbox-index-v1.json")));
+        let index = load_index(fs.as_ref(), &at(".")).expect("read index");
+        assert!(index.entries.contains_key("a.txt"));
     }
 
     #[test]

@@ -338,12 +338,66 @@ fn git_commits_only_staged_paths() {
     };
     assert_eq!(git_tree(), "a.txt\n");
 
+    let git_status = || {
+        let output = std::process::Command::new("git")
+            .args(["--no-pager", "status", "--short"])
+            .current_dir(dir.path())
+            .output()
+            .expect("bug: run git status");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("bug: status is UTF-8")
+    };
+    assert_eq!(git_status(), "?? b.txt\n");
+
     fs.write(&a, b"second a\n").expect("bug: edit a");
+    assert_eq!(git_status(), " M a.txt\n?? b.txt\n");
+    assert!(git(fs.as_ref(), &["add", "a.txt"]).success());
+    assert_eq!(git_status(), "M  a.txt\n?? b.txt\n");
+
     fs.write(&b, b"second b\n").expect("bug: edit b");
     fs.write(&c, b"untracked c\n").expect("bug: write c");
     assert!(git(fs.as_ref(), &["add", "a.txt", "b.txt"]).success());
     assert!(git(fs.as_ref(), &["commit", "-m", "second"]).success());
     assert_eq!(git_tree(), "a.txt\nb.txt\n");
+}
+
+/// A commit contains the blob that was staged, not whatever is in the working
+/// copy at commit time.
+#[cfg(all(feature = "vcs", not(target_family = "wasm")))]
+#[test]
+fn git_commits_the_staged_blob_not_later_edits() {
+    use sandbox_embedded::SandboxFs as _;
+
+    fn git(fs: &dyn SandboxFs, args: &[&str]) -> sandbox_embedded::dispatch::CommandOutput {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        sandbox_embedded::vcs::git(fs, sandbox_embedded::SANDBOX_ROOT, &args)
+    }
+
+    let dir = tempfile::tempdir().expect("bug: staged blob fixture");
+    let fs = sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: open sandbox");
+    let path =
+        sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "a.txt").expect("bug: path");
+    fs.write(&path, b"staged\n").expect("bug: write staged");
+    assert!(git(&fs, &["init"]).success());
+    assert!(git(&fs, &["add", "a.txt"]).success());
+    fs.write(&path, b"working\n").expect("bug: write working");
+    assert!(git(&fs, &["commit", "-m", "staged"]).success());
+
+    let show = std::process::Command::new("git")
+        .args(["--no-pager", "show", "HEAD:a.txt"])
+        .current_dir(dir.path())
+        .output()
+        .expect("bug: run git show");
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    assert_eq!(show.stdout, b"staged\n");
 }
 
 /// What this crate writes must be readable by real `git`.
