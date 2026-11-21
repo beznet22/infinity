@@ -304,6 +304,52 @@ fn native_commits_and_copies_survive_a_reopen() {
         .expect("bug: atomic replacements must remain writable");
 }
 
+#[cfg(all(feature = "vcs", not(target_family = "wasm")))]
+#[test]
+fn git_commits_only_staged_paths() {
+    use sandbox_embedded::SandboxFs as _;
+
+    fn git(fs: &dyn SandboxFs, args: &[&str]) -> sandbox_embedded::dispatch::CommandOutput {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        sandbox_embedded::vcs::git(fs, sandbox_embedded::SANDBOX_ROOT, &args)
+    }
+
+    let dir = tempfile::tempdir().expect("bug: git staging fixture");
+    let fs =
+        Arc::new(sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: open staging sandbox"));
+    let a = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "a.txt").expect("bug: a");
+    let b = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "b.txt").expect("bug: b");
+    let c = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "c.txt").expect("bug: c");
+    fs.write(&a, b"first a\n").expect("bug: write a");
+    fs.write(&b, b"first b\n").expect("bug: write b");
+    assert!(git(fs.as_ref(), &["init"]).success());
+    assert!(!git(fs.as_ref(), &["commit", "-m", "empty"]).success());
+    assert!(git(fs.as_ref(), &["add", "a.txt"]).success());
+    assert!(git(fs.as_ref(), &["commit", "-m", "first"]).success());
+
+    let git_tree = || {
+        let output = std::process::Command::new("git")
+            .args(["--no-pager", "ls-tree", "-r", "--name-only", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .expect("bug: run git ls-tree");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("bug: tree names are UTF-8")
+    };
+    assert_eq!(git_tree(), "a.txt\n");
+
+    fs.write(&a, b"second a\n").expect("bug: edit a");
+    fs.write(&b, b"second b\n").expect("bug: edit b");
+    fs.write(&c, b"untracked c\n").expect("bug: write c");
+    assert!(git(fs.as_ref(), &["add", "a.txt", "b.txt"]).success());
+    assert!(git(fs.as_ref(), &["commit", "-m", "second"]).success());
+    assert_eq!(git_tree(), "a.txt\nb.txt\n");
+}
+
 /// What this crate writes must be readable by real `git`.
 ///
 /// This is the assertion that separates a real object store from a private

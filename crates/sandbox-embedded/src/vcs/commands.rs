@@ -15,13 +15,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::dispatch::CommandOutput;
 use crate::fs::{SandboxFs, SandboxPath, resolve};
-use crate::vcs::commit::{Signature, write_commit, write_tree_for};
+use crate::vcs::commit::{Signature, write_commit, write_tree_for_selected};
 use crate::vcs::objects::{DEFAULT_REF, ObjectStore};
 
 /// `.jj`, relative to the sandbox root.
 pub const JJ_DIR: &str = ".jj";
 /// The jj state file.
 pub const JJ_STATE: &str = ".jj/sandbox-v1.json";
+const GIT_INDEX_STATE: &str = ".git/sandbox-index-v1.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StagedIndex {
+    version: u8,
+    entries: std::collections::BTreeSet<String>,
+}
 
 /// A jujutsu change id, which survives amends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +147,7 @@ fn run_git(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, San
             }
             Ok(out)
         }
-        "add" => Ok(String::new()),
+        "add" => add(fs, &root, cwd, args),
         "commit" => commit(fs, &root, args),
         "log" => log(fs, &root),
         "diff" => diff_against_head(fs, &root),
@@ -163,25 +170,209 @@ fn open<'a>(root: &SandboxPath, fs: &'a dyn SandboxFs) -> Result<ObjectStore<'a>
     Ok(store)
 }
 
+fn add(
+    fs: &dyn SandboxFs,
+    root: &SandboxPath,
+    cwd: &str,
+    args: &[String],
+) -> Result<String, SandboxError> {
+    let mut index = load_index(fs, root)?;
+    let mut all = false;
+    let mut targets = Vec::new();
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "-A" | "--all" => all = true,
+            value if value.starts_with('-') => {
+                return Err(SandboxError::Other(format!(
+                    "git add: unsupported option {value}"
+                )));
+            }
+            value => targets.push(value.to_owned()),
+        }
+    }
+    if all && !targets.is_empty() {
+        return Err(SandboxError::Other(
+            "git add: -A cannot be combined with paths".to_owned(),
+        ));
+    }
+    if !all && targets.is_empty() {
+        return Err(SandboxError::Other(
+            "git add: expected paths or -A".to_owned(),
+        ));
+    }
+    if all {
+        index.entries = collect_all(fs, root)?;
+    } else {
+        for target in targets {
+            let path = resolve(cwd, &target)?;
+            let root_virtual = root.as_virtual();
+            let target_virtual = path.as_virtual();
+            if target_virtual != root_virtual
+                && !target_virtual.starts_with(&format!("{root_virtual}/"))
+            {
+                return Err(SandboxError::Other(format!(
+                    "git add: {target}: outside the repository"
+                )));
+            }
+            if !fs.exists(&path) {
+                return Err(SandboxError::Other(format!(
+                    "git add: {target}: pathspec did not match any file"
+                )));
+            }
+            let relative = if target_virtual == root_virtual {
+                String::new()
+            } else {
+                target_virtual
+                    .strip_prefix(&format!("{root_virtual}/"))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let mut entries = 0usize;
+            collect_into(fs, &path, &relative, &mut index.entries, 0, &mut entries)?;
+        }
+    }
+    save_index(fs, root, &index)?;
+    Ok(String::new())
+}
+
 fn commit(fs: &dyn SandboxFs, root: &SandboxPath, args: &[String]) -> Result<String, SandboxError> {
     let store = open(root, fs)?;
-    let message = match args.iter().position(|arg| arg == "-m") {
-        Some(index) => args
-            .get(index + 1)
-            .cloned()
-            .ok_or_else(|| SandboxError::Other("git commit: -m needs a message".to_owned()))?,
-        None => {
-            return Err(SandboxError::Other(
-                "git commit: a message is required (-m \"...\")".to_owned(),
-            ));
+    let mut message = None;
+    let mut all = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "commit" => {}
+            "-m" => {
+                index += 1;
+                message = Some(args.get(index).cloned().ok_or_else(|| {
+                    SandboxError::Other("git commit: -m needs a message".to_owned())
+                })?);
+            }
+            "-a" | "--all" => all = true,
+            other => {
+                return Err(SandboxError::Other(format!(
+                    "git commit: unsupported argument {other}"
+                )));
+            }
         }
-    };
+        index += 1;
+    }
+    let message = message.ok_or_else(|| {
+        SandboxError::Other("git commit: a message is required (-m \"...\")".to_owned())
+    })?;
 
-    let tree = write_tree_for(&store, fs, root, true)?;
+    let mut staged = load_index(fs, root)?;
+    if all {
+        staged.entries = collect_all(fs, root)?;
+    }
+    let mut existing = std::collections::BTreeSet::new();
+    for path in &staged.entries {
+        let resolved = resolve(&root.as_virtual(), path)?;
+        if fs.exists(&resolved) {
+            existing.insert(path.clone());
+        }
+    }
+    staged.entries = existing;
+    if staged.entries.is_empty() {
+        return Err(SandboxError::Other(
+            "git commit: nothing staged; use git add or git commit -a".to_owned(),
+        ));
+    }
+    let tree = write_tree_for_selected(&store, fs, root, &staged.entries)?;
     let parents: Vec<_> = store.head_commit()?.into_iter().collect();
     let id = write_commit(&store, tree, parents, &message, &Signature::default())?;
     store.set_ref(DEFAULT_REF, id)?;
+    save_index(fs, root, &staged)?;
     Ok(format!("[{DEFAULT_REF}] {id} {message}\n"))
+}
+
+fn index_path(root: &SandboxPath) -> Result<SandboxPath, SandboxError> {
+    resolve(&root.as_virtual(), GIT_INDEX_STATE)
+}
+
+fn load_index(fs: &dyn SandboxFs, root: &SandboxPath) -> Result<StagedIndex, SandboxError> {
+    let path = index_path(root)?;
+    if !fs.exists(&path) {
+        return Ok(StagedIndex {
+            version: 1,
+            entries: Default::default(),
+        });
+    }
+    let index: StagedIndex = serde_json::from_slice(&fs.read(&path)?)
+        .map_err(|error| SandboxError::Other(format!("git: index is corrupt: {error}")))?;
+    if index.version != 1 {
+        return Err(SandboxError::Other(format!(
+            "git: unsupported index version {}",
+            index.version
+        )));
+    }
+    Ok(index)
+}
+
+fn save_index(
+    fs: &dyn SandboxFs,
+    root: &SandboxPath,
+    index: &StagedIndex,
+) -> Result<(), SandboxError> {
+    let path = index_path(root)?;
+    let bytes = serde_json::to_vec_pretty(index)
+        .map_err(|error| SandboxError::Other(format!("git: cannot encode index: {error}")))?;
+    fs.write(&path, &bytes)
+}
+
+fn collect_all(
+    fs: &dyn SandboxFs,
+    root: &SandboxPath,
+) -> Result<std::collections::BTreeSet<String>, SandboxError> {
+    let mut entries = std::collections::BTreeSet::new();
+    let mut count = 0usize;
+    collect_into(fs, root, "", &mut entries, 0, &mut count)?;
+    Ok(entries)
+}
+
+fn collect_into(
+    fs: &dyn SandboxFs,
+    directory: &SandboxPath,
+    prefix: &str,
+    entries: &mut std::collections::BTreeSet<String>,
+    depth: usize,
+    count: &mut usize,
+) -> Result<(), SandboxError> {
+    if depth > crate::limits::MAX_WALK_DEPTH {
+        return Err(SandboxError::Other(format!(
+            "git add: directory depth exceeds {}",
+            crate::limits::MAX_WALK_DEPTH
+        )));
+    }
+    if !fs.is_dir(directory) {
+        entries.insert(prefix.to_owned());
+        return Ok(());
+    }
+    for entry in fs.list(directory)? {
+        if prefix.is_empty() && entry.name == ".git" {
+            continue;
+        }
+        *count += 1;
+        if *count > crate::limits::MAX_WALK_ENTRIES {
+            return Err(SandboxError::Other(format!(
+                "git add: entry count exceeds {}",
+                crate::limits::MAX_WALK_ENTRIES
+            )));
+        }
+        let relative = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        let child = resolve(&directory.as_virtual(), &entry.name)?;
+        if entry.is_dir {
+            collect_into(fs, &child, &relative, entries, depth + 1, count)?;
+        } else {
+            entries.insert(relative);
+        }
+    }
+    Ok(())
 }
 
 fn log(fs: &dyn SandboxFs, root: &SandboxPath) -> Result<String, SandboxError> {
@@ -448,11 +639,48 @@ mod tests {
         let (fs, _dir) = memory();
         fs.write(&at("a.txt"), b"hello\n").expect("write");
         run_git_at(fs.as_ref(), &["init"]);
+        assert!(run_git_at(fs.as_ref(), &["add", "-A"]).success());
         let commit = run_git_at(fs.as_ref(), &["commit", "-m", "first"]);
         assert!(commit.success(), "{}", commit.stderr);
 
         let store = ObjectStore::open(fs.as_ref(), &at(".")).expect("open");
         assert!(store.head_commit().expect("head").is_some());
+    }
+
+    #[test]
+    fn add_records_exactly_the_named_paths() {
+        let (fs, _dir) = memory();
+        fs.write(&at("a.txt"), b"a").expect("write");
+        fs.write(&at("b.txt"), b"b").expect("write");
+        run_git_at(fs.as_ref(), &["init"]);
+        let add = run_git_at(fs.as_ref(), &["add", "a.txt"]);
+        assert!(add.success(), "{}", add.stderr);
+        let index: StagedIndex = serde_json::from_slice(
+            &fs.read(&at(".git/sandbox-index-v1.json"))
+                .expect("read index"),
+        )
+        .expect("parse index");
+        assert!(index.entries.contains("a.txt"));
+        assert!(!index.entries.contains("b.txt"));
+
+        let commit = run_git_at(fs.as_ref(), &["commit", "-m", "first"]);
+        assert!(commit.success(), "{}", commit.stderr);
+    }
+
+    #[test]
+    fn commit_without_staging_is_refused() {
+        let (fs, _dir) = memory();
+        fs.write(&at("a.txt"), b"a").expect("write");
+        run_git_at(fs.as_ref(), &["init"]);
+        let commit = run_git_at(fs.as_ref(), &["commit", "-m", "first"]);
+        assert!(!commit.success());
+        assert!(
+            commit.stderr.contains("nothing staged"),
+            "{}",
+            commit.stderr
+        );
+        let commit = run_git_at(fs.as_ref(), &["commit", "-a", "-m", "first"]);
+        assert!(commit.success(), "{}", commit.stderr);
     }
 
     #[test]

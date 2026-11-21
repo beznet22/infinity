@@ -44,20 +44,49 @@ pub fn write_tree_for(
     dir: &SandboxPath,
     is_root: bool,
 ) -> Result<ObjectId, SandboxError> {
+    write_tree(store, fs, dir, is_root, "", None)?
+        .ok_or_else(|| SandboxError::Other("git: root tree was not written".to_owned()))
+}
+
+/// Write a tree containing only staged relative paths.
+pub fn write_tree_for_selected(
+    store: &ObjectStore<'_>,
+    fs: &dyn SandboxFs,
+    root: &SandboxPath,
+    selected: &std::collections::BTreeSet<String>,
+) -> Result<ObjectId, SandboxError> {
+    write_tree(store, fs, root, true, "", Some(selected))?
+        .ok_or_else(|| SandboxError::Other("git commit: staged tree is empty".to_owned()))
+}
+
+fn write_tree(
+    store: &ObjectStore<'_>,
+    fs: &dyn SandboxFs,
+    dir: &SandboxPath,
+    is_root: bool,
+    prefix: &str,
+    selected: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Option<ObjectId>, SandboxError> {
     let mut entries = Vec::new();
     for entry in fs.list(dir)? {
         if is_root && entry.name == GIT_DIR {
             continue;
         }
+        let relative = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
         let child = resolve(&dir.as_virtual(), &entry.name)?;
         if entry.is_dir {
-            let id = write_tree_for(store, fs, &child, false)?;
-            entries.push(TreeEntry {
-                mode: EntryKind::Tree.into(),
-                name: entry.name,
-                id,
-            });
-        } else {
+            if let Some(tree) = write_tree(store, fs, &child, false, &relative, selected)? {
+                entries.push(TreeEntry {
+                    mode: EntryKind::Tree.into(),
+                    name: entry.name,
+                    id: tree,
+                });
+            }
+        } else if selected.is_none_or(|paths| paths.contains(&relative)) {
             let id = store.write_blob(&fs.read(&child)?)?;
             entries.push(TreeEntry {
                 mode: EntryKind::Blob.into(),
@@ -66,7 +95,11 @@ pub fn write_tree_for(
             });
         }
     }
-    store.write_tree(entries)
+    if is_root || !entries.is_empty() || selected.is_none() {
+        store.write_tree(entries).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Write a commit object and return its id.
