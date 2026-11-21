@@ -16,7 +16,11 @@
 //! the Web Lock in the host already prevents.
 
 #[cfg(target_family = "wasm")]
+use std::cell::RefCell;
+#[cfg(target_family = "wasm")]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_family = "wasm")]
+use std::future::Future;
 
 use sandbox_core::error::SandboxError;
 #[cfg(target_family = "wasm")]
@@ -39,9 +43,15 @@ pub const SNAPSHOT_FILE: &str = "sandbox-v1.snap";
 #[cfg(target_family = "wasm")]
 const V2_DIRECTORY: &str = "sandbox-v2";
 #[cfg(target_family = "wasm")]
+const WORKSPACES_DIRECTORY: &str = "workspaces";
+#[cfg(target_family = "wasm")]
+const DEFAULT_WORKSPACE: &str = "default";
+#[cfg(target_family = "wasm")]
 const BLOB_DIRECTORY: &str = "blobs";
 #[cfg(target_family = "wasm")]
 const MANIFEST_FILE: &str = "manifest-v1.json";
+#[cfg(target_family = "wasm")]
+const STREAM_FILE: &str = "stream-v2.bin";
 
 #[cfg(target_family = "wasm")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +92,23 @@ pub struct IncrementalCommit {
     pub deleted_files: usize,
 }
 
+#[cfg(target_family = "wasm")]
+fn validate_workspace_id(workspace: &str) -> Result<(), SandboxError> {
+    if workspace.is_empty()
+        || workspace.len() > 128
+        || workspace == "."
+        || workspace == ".."
+        || !workspace
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(SandboxError::Other(format!(
+            "opfs: invalid workspace id {workspace:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Read the snapshot, or `None` when this origin has never written one.
 #[cfg(target_family = "wasm")]
 pub async fn read() -> Result<Option<Snapshot>, SandboxError> {
@@ -91,8 +118,26 @@ pub async fn read() -> Result<Option<Snapshot>, SandboxError> {
 /// Read and decode in bounded slices.
 #[cfg(target_family = "wasm")]
 pub async fn read_with_limits(limits: SnapshotLimits) -> Result<Option<Snapshot>, SandboxError> {
-    if let Some(snapshot) = read_incremental_with_limits(limits).await? {
+    read_workspace_with_limits(DEFAULT_WORKSPACE, limits).await
+}
+
+/// Read and decode one namespaced workspace under its exclusive Web Lock.
+#[cfg(target_family = "wasm")]
+pub async fn read_workspace_with_limits(
+    workspace: &str,
+    limits: SnapshotLimits,
+) -> Result<Option<Snapshot>, SandboxError> {
+    let _guard = acquire_workspace_guard(workspace).await?;
+    if let Some(snapshot) = read_incremental_workspace_with_limits(workspace, limits).await? {
         return Ok(Some(snapshot));
+    }
+    if let Some(bytes) = read_workspace_stream(workspace).await? {
+        let mut decoder = SnapshotDecoder::new(limits)?;
+        decoder.push(&bytes)?;
+        return decoder.finish().map(Some);
+    }
+    if workspace != DEFAULT_WORKSPACE {
+        return Ok(None);
     }
     let Some(file) = open_file(false).await? else {
         return Ok(None);
@@ -130,27 +175,60 @@ pub async fn read_with_limits(limits: SnapshotLimits) -> Result<Option<Snapshot>
 /// Write the snapshot, replacing whatever was there.
 #[cfg(target_family = "wasm")]
 pub async fn write(snapshot: &Snapshot) -> Result<(), SandboxError> {
-    let mut stream = SnapshotStream::from_snapshot(snapshot, SnapshotLimits::default())?;
-    write_stream(&mut stream).await
+    write_workspace(DEFAULT_WORKSPACE, snapshot, SnapshotLimits::default()).await
+}
+
+/// Write a snapshot into a namespaced workspace under its exclusive Web Lock.
+#[cfg(target_family = "wasm")]
+pub async fn write_workspace(
+    workspace: &str,
+    snapshot: &Snapshot,
+    limits: SnapshotLimits,
+) -> Result<(), SandboxError> {
+    let mut stream = SnapshotStream::from_snapshot(snapshot, limits)?;
+    write_stream_workspace(workspace, &mut stream).await
 }
 
 /// Capture and write a live filesystem without materialising an archive image.
 #[cfg(target_family = "wasm")]
 pub async fn write_fs(fs: &dyn SandboxFs, limits: SnapshotLimits) -> Result<(), SandboxError> {
+    write_fs_workspace(DEFAULT_WORKSPACE, fs, limits).await
+}
+
+/// Capture and write one namespaced workspace.
+#[cfg(target_family = "wasm")]
+pub async fn write_fs_workspace(
+    workspace: &str,
+    fs: &dyn SandboxFs,
+    limits: SnapshotLimits,
+) -> Result<(), SandboxError> {
     let mut stream = SnapshotStream::capture(fs, limits)?;
-    write_stream(&mut stream).await
+    write_stream_workspace(workspace, &mut stream).await
 }
 
 /// Consume a bounded snapshot stream into one OPFS file.
 #[cfg(target_family = "wasm")]
 pub async fn write_stream(stream: &mut SnapshotStream<'_>) -> Result<(), SandboxError> {
-    let file = open_file(true).await?.ok_or_else(|| {
-        SandboxError::Other("opfs: could not create the snapshot file".to_owned())
-    })?;
-    let writable = file
-        .create_writable()
-        .await
-        .map_err(|error| transport("write", error))?;
+    write_stream_workspace(DEFAULT_WORKSPACE, stream).await
+}
+
+/// Consume a bounded stream into a workspace's full-snapshot file.
+#[cfg(target_family = "wasm")]
+pub async fn write_stream_workspace(
+    workspace: &str,
+    stream: &mut SnapshotStream<'_>,
+) -> Result<(), SandboxError> {
+    let _guard = acquire_workspace_guard(workspace).await?;
+    let file = if workspace == DEFAULT_WORKSPACE {
+        open_file(true).await?
+    } else {
+        let root = workspace_root(workspace, true)
+            .await?
+            .ok_or_else(|| SandboxError::Other("opfs: cannot create workspace".to_owned()))?;
+        open_named_file(&root, STREAM_FILE, true).await?
+    }
+    .ok_or_else(|| SandboxError::Other("opfs: could not create the snapshot file".to_owned()))?;
+    let writable = create_exclusive_writable(&file).await?;
     let writable: web_sys::FileSystemWritableFileStream = writable
         .dyn_into()
         .map_err(|error| transport("write", error))?;
@@ -162,8 +240,6 @@ pub async fn write_stream(stream: &mut SnapshotStream<'_>) -> Result<(), Sandbox
             .await
             .map_err(|error| transport("write", error))?;
     }
-    // `close` truncates to what was written, so a smaller snapshot cannot leave
-    // the tail of a larger one behind.
     wasm_bindgen_futures::JsFuture::from(writable.close())
         .await
         .map_err(|error| transport("write", error))?;
@@ -176,11 +252,24 @@ pub async fn write_incremental(
     fs: &MemoryFs,
     limits: SnapshotLimits,
 ) -> Result<IncrementalCommit, SandboxError> {
+    write_incremental_workspace(DEFAULT_WORKSPACE, fs, limits).await
+}
+
+/// Persist dirty files for one namespaced workspace under its exclusive lock.
+#[cfg(target_family = "wasm")]
+pub async fn write_incremental_workspace(
+    workspace: &str,
+    fs: &MemoryFs,
+    limits: SnapshotLimits,
+) -> Result<IncrementalCommit, SandboxError> {
+    let _guard = acquire_workspace_guard(workspace).await?;
     validate_limits(limits)?;
     let metadata = fs.metadata()?;
     let dirty = fs.dirty_state()?;
     let dirty: BTreeSet<String> = dirty.files.into_iter().collect();
-    let previous = load_manifest().await?.unwrap_or_default();
+    let previous = load_manifest_with_limits(workspace, SnapshotLimits::default())
+        .await?
+        .unwrap_or_default();
     let old_blobs: BTreeSet<String> = previous
         .files
         .iter()
@@ -192,7 +281,7 @@ pub async fn write_incremental(
         .map(|entry| (entry.path.clone(), entry))
         .collect();
 
-    let root = v2_root(true)
+    let root = workspace_root(workspace, true)
         .await?
         .ok_or_else(|| SandboxError::Other("opfs: cannot create v2 root".to_owned()))?;
     let blobs = child_directory(&root, BLOB_DIRECTORY, true)
@@ -310,10 +399,11 @@ async fn persist_file(
 }
 
 #[cfg(target_family = "wasm")]
-async fn read_incremental_with_limits(
+async fn read_incremental_workspace_with_limits(
+    workspace: &str,
     limits: SnapshotLimits,
 ) -> Result<Option<Snapshot>, SandboxError> {
-    let Some(manifest) = load_manifest_with_limits(limits).await? else {
+    let Some(manifest) = load_manifest_with_limits(workspace, limits).await? else {
         return Ok(None);
     };
     if manifest.version != 1 {
@@ -328,7 +418,7 @@ async fn read_incremental_with_limits(
             limits.max_entries
         )));
     }
-    let root = v2_root(false)
+    let root = workspace_root(workspace, false)
         .await?
         .ok_or_else(|| SandboxError::Other("opfs: v2 directory disappeared".to_owned()))?;
     let blobs = child_directory(&root, BLOB_DIRECTORY, false)
@@ -402,15 +492,11 @@ fn is_blob_name(name: &str) -> bool {
 }
 
 #[cfg(target_family = "wasm")]
-async fn load_manifest() -> Result<Option<Manifest>, SandboxError> {
-    load_manifest_with_limits(SnapshotLimits::default()).await
-}
-
-#[cfg(target_family = "wasm")]
 async fn load_manifest_with_limits(
+    workspace: &str,
     limits: SnapshotLimits,
 ) -> Result<Option<Manifest>, SandboxError> {
-    let Some(root) = v2_root(false).await? else {
+    let Some(root) = workspace_root(workspace, false).await? else {
         return Ok(None);
     };
     let Some(bytes) = read_named_file(&root, MANIFEST_FILE).await? else {
@@ -439,6 +525,52 @@ async fn v2_root(create: bool) -> Result<Option<web_sys::FileSystemDirectoryHand
 }
 
 #[cfg(target_family = "wasm")]
+async fn workspace_root(
+    workspace: &str,
+    create: bool,
+) -> Result<Option<web_sys::FileSystemDirectoryHandle>, SandboxError> {
+    validate_workspace_id(workspace)?;
+    let Some(base) = v2_root(create).await? else {
+        return Ok(None);
+    };
+    if workspace == DEFAULT_WORKSPACE {
+        return Ok(Some(base));
+    }
+    let Some(workspaces) = child_directory(&base, WORKSPACES_DIRECTORY, create).await? else {
+        return Ok(None);
+    };
+    child_directory(&workspaces, workspace, create).await
+}
+
+#[cfg(target_family = "wasm")]
+async fn read_workspace_stream(workspace: &str) -> Result<Option<Vec<u8>>, SandboxError> {
+    let Some(root) = workspace_root(workspace, false).await? else {
+        return Ok(None);
+    };
+    read_named_file(&root, STREAM_FILE).await
+}
+
+#[cfg(target_family = "wasm")]
+async fn open_named_file(
+    root: &web_sys::FileSystemDirectoryHandle,
+    name: &str,
+    create: bool,
+) -> Result<Option<web_sys::FileSystemFileHandle>, SandboxError> {
+    let options = web_sys::FileSystemGetFileOptions::new();
+    options.set_create(create);
+    match wasm_bindgen_futures::JsFuture::from(root.get_file_handle_with_options(name, &options))
+        .await
+    {
+        Ok(value) => value
+            .dyn_into::<web_sys::FileSystemFileHandle>()
+            .map(Some)
+            .map_err(|error| transport("open file handle", error)),
+        Err(error) if !create && is_not_found(&error) => Ok(None),
+        Err(error) => Err(transport("open", error)),
+    }
+}
+
+#[cfg(target_family = "wasm")]
 async fn child_directory(
     parent: &web_sys::FileSystemDirectoryHandle,
     name: &str,
@@ -461,6 +593,32 @@ async fn child_directory(
 }
 
 #[cfg(target_family = "wasm")]
+async fn create_exclusive_writable(
+    file: &web_sys::FileSystemFileHandle,
+) -> Result<wasm_bindgen::JsValue, SandboxError> {
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &options,
+        &wasm_bindgen::JsValue::from_str("mode"),
+        &wasm_bindgen::JsValue::from_str("exclusive"),
+    )
+    .map_err(|error| transport("build writable options", error))?;
+    let create = js_sys::Reflect::get(file, &wasm_bindgen::JsValue::from_str("createWritable"))
+        .map_err(|error| transport("resolve createWritable", error))?;
+    let create: js_sys::Function = create
+        .dyn_into()
+        .map_err(|error| transport("cast createWritable", error))?;
+    wasm_bindgen_futures::JsFuture::from(
+        create
+            .call1(file, &options)
+            .map_err(|error| transport("create writable", error))?
+            .unchecked_into::<js_sys::Promise>(),
+    )
+    .await
+    .map_err(|error| transport("create writable", error))
+}
+
+#[cfg(target_family = "wasm")]
 async fn write_named_file(
     directory: &web_sys::FileSystemDirectoryHandle,
     name: &str,
@@ -475,10 +633,7 @@ async fn write_named_file(
     .map_err(|error| transport("open file", error))?
     .dyn_into::<web_sys::FileSystemFileHandle>()
     .map_err(|error| transport("open file", error))?;
-    let writable = handle
-        .create_writable()
-        .await
-        .map_err(|error| transport("write", error))?;
+    let writable = create_exclusive_writable(&handle).await?;
     let writable: web_sys::FileSystemWritableFileStream = writable
         .dyn_into()
         .map_err(|error| transport("write", error))?;
@@ -540,28 +695,162 @@ async fn remove_named_file(
     }
 }
 
-/// Remove all persisted forms, including the legacy single archive.
+/// Remove the default workspace's persisted forms, including its legacy archive.
 #[cfg(target_family = "wasm")]
 pub async fn clear() -> Result<(), SandboxError> {
-    let Some(root) = directory().await? else {
-        return Ok(());
-    };
+    clear_workspace(DEFAULT_WORKSPACE).await
+}
+
+/// Remove exactly one namespaced workspace under its exclusive lock.
+#[cfg(target_family = "wasm")]
+pub async fn clear_workspace(workspace: &str) -> Result<(), SandboxError> {
+    let _guard = acquire_workspace_guard(workspace).await?;
+    validate_workspace_id(workspace)?;
+    if workspace == DEFAULT_WORKSPACE {
+        if let Some(root) = v2_root(false).await? {
+            remove_named_file(&root, MANIFEST_FILE).await?;
+            remove_named_file(&root, STREAM_FILE).await?;
+            remove_directory(&root, BLOB_DIRECTORY).await?;
+        }
+        let Some(root) = directory().await? else {
+            return Ok(());
+        };
+        match root.remove_entry(SNAPSHOT_FILE).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(transport("clear", error)),
+        }
+    } else {
+        if let Some(base) = v2_root(false).await?
+            && let Some(workspaces) = child_directory(&base, WORKSPACES_DIRECTORY, false).await?
+        {
+            remove_directory(&workspaces, workspace).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn remove_directory(
+    parent: &web_sys::FileSystemDirectoryHandle,
+    name: &str,
+) -> Result<(), SandboxError> {
     let options = web_sys::FileSystemRemoveOptions::new();
     options.set_recursive(true);
-    match wasm_bindgen_futures::JsFuture::from(
-        root.remove_entry_with_options(V2_DIRECTORY, &options),
-    )
-    .await
+    match wasm_bindgen_futures::JsFuture::from(parent.remove_entry_with_options(name, &options))
+        .await
     {
-        Ok(_) => {}
-        Err(error) if is_not_found(&error) => {}
-        Err(error) => return Err(transport("clear v2", error)),
-    }
-    match root.remove_entry(SNAPSHOT_FILE).await {
         Ok(_) => Ok(()),
         Err(error) if is_not_found(&error) => Ok(()),
-        Err(error) => Err(transport("clear", error)),
+        Err(error) => Err(transport("remove directory", error)),
     }
+}
+
+#[cfg(target_family = "wasm")]
+thread_local! {
+    static ACTIVE_LOCKS: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+}
+
+#[cfg(target_family = "wasm")]
+struct WebLockGuard {
+    name: String,
+    release: js_sys::Function,
+    _callback:
+        wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue) -> wasm_bindgen::JsValue>,
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for WebLockGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOCKS.with(|locks| {
+            locks.borrow_mut().remove(&self.name);
+        });
+        self.release
+            .call0(&wasm_bindgen::JsValue::UNDEFINED)
+            .expect("bug: Web Lock release callback failed");
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn acquire_workspace_guard(workspace: &str) -> Result<Option<WebLockGuard>, SandboxError> {
+    validate_workspace_id(workspace)?;
+    let name = format!("infinity-sandbox:{workspace}");
+    if ACTIVE_LOCKS.with(|locks| locks.borrow().contains(&name)) {
+        return Ok(None);
+    }
+    let global = js_sys::global();
+    let navigator = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("navigator"))
+        .map_err(|error| transport("resolve navigator", error))?;
+    let locks = js_sys::Reflect::get(&navigator, &wasm_bindgen::JsValue::from_str("locks"))
+        .map_err(|error| transport("resolve Web Locks", error))?;
+    if locks.is_undefined() || locks.is_null() {
+        return Err(SandboxError::Other(
+            "opfs: Web Locks are unavailable in this context".to_owned(),
+        ));
+    }
+    let request = js_sys::Reflect::get(&locks, &wasm_bindgen::JsValue::from_str("request"))
+        .map_err(|error| transport("resolve Web Lock request", error))?;
+    let request: js_sys::Function = request
+        .dyn_into()
+        .map_err(|error| transport("cast Web Lock request", error))?;
+
+    let mut acquired_resolve = None;
+    let acquired = js_sys::Promise::new(&mut |resolve, _reject| {
+        acquired_resolve = Some(resolve);
+    });
+    let mut release_resolve = None;
+    let release = js_sys::Promise::new(&mut |resolve, _reject| {
+        release_resolve = Some(resolve);
+    });
+    let mut acquired_on_grant =
+        Some(acquired_resolve.ok_or_else(|| {
+            SandboxError::Other("opfs: acquisition resolver unavailable".to_owned())
+        })?);
+    let callback_release = release.clone();
+    let callback = wasm_bindgen::closure::Closure::<
+        dyn FnMut(wasm_bindgen::JsValue) -> wasm_bindgen::JsValue,
+    >::new(move |_lock| {
+        if let Some(resolve) = acquired_on_grant.take() {
+            resolve
+                .call0(&wasm_bindgen::JsValue::UNDEFINED)
+                .expect("bug: Web Lock acquisition callback failed");
+        }
+        callback_release.clone().into()
+    });
+    let callback_js: js_sys::Function = callback.as_ref().clone().unchecked_into();
+    let request_promise = request
+        .call2(
+            &locks,
+            &wasm_bindgen::JsValue::from_str(&name),
+            &callback_js,
+        )
+        .map_err(|error| transport("request Web Lock", error))?;
+
+    let race = js_sys::Array::new();
+    race.push(&acquired.into());
+    race.push(&request_promise);
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&race))
+        .await
+        .map_err(|error| transport("wait for Web Lock", error))?;
+    ACTIVE_LOCKS.with(|locks| {
+        locks.borrow_mut().insert(name.clone());
+    });
+    Ok(Some(WebLockGuard {
+        name,
+        release: release_resolve
+            .ok_or_else(|| SandboxError::Other("opfs: release resolver unavailable".to_owned()))?,
+        _callback: callback,
+    }))
+}
+
+/// Hold the origin-wide exclusive lock for a workspace around a host operation.
+#[cfg(target_family = "wasm")]
+pub async fn with_workspace_lock<T, F>(workspace: &str, operation: F) -> Result<T, SandboxError>
+where
+    F: Future<Output = Result<T, SandboxError>>,
+{
+    let _guard = acquire_workspace_guard(workspace).await?;
+    operation.await
 }
 
 #[cfg(target_family = "wasm")]

@@ -320,20 +320,23 @@ fn path_contract() -> Result<String, String> {
             == "/workspace/etc/passwd",
         "absolute path remapping",
     )?;
+    require(
+        resolve(SANDBOX_ROOT, " ").map_err(error)?.as_relative() == " ",
+        "whitespace filename was not preserved",
+    )?;
     for invalid in [
         "../escape",
         "a/../../escape",
         r"C:\\windows",
         "bad\\path",
         "bad\0path",
-        " ",
     ] {
         require(
             resolve(SANDBOX_ROOT, invalid).is_err(),
             format!("accepted invalid path {invalid:?}"),
         )?;
     }
-    Ok("relative/absolute/root normalization and traversal/Windows/NUL rejection".to_owned())
+    Ok("relative/absolute/root normalization, traversal/Windows/NUL rejection, and space preservation".to_owned())
 }
 
 fn filesystem_contract(fs: &dyn SandboxFs) -> Result<String, String> {
@@ -720,6 +723,65 @@ async fn wasm_opfs_contract(fs: Arc<dyn SandboxFs>) -> Result<String, String> {
             .is_none(),
         "clear left an incremental snapshot behind",
     )?;
+
+    let alpha = sandbox_embedded::fs::MemoryFs::new();
+    alpha.write(&at("alpha.txt")?, b"alpha").map_err(error)?;
+    let beta = sandbox_embedded::fs::MemoryFs::new();
+    beta.write(&at("beta.txt")?, b"beta").map_err(error)?;
+    sandbox_embedded::opfs::write_incremental_workspace("alpha", &alpha, limits)
+        .await
+        .map_err(error)?;
+    sandbox_embedded::opfs::write_incremental_workspace("beta", &beta, limits)
+        .await
+        .map_err(error)?;
+    let alpha_snapshot = sandbox_embedded::opfs::read_workspace_with_limits("alpha", limits)
+        .await
+        .map_err(error)?
+        .ok_or_else(|| "alpha workspace missing".to_owned())?;
+    let beta_snapshot = sandbox_embedded::opfs::read_workspace_with_limits("beta", limits)
+        .await
+        .map_err(error)?
+        .ok_or_else(|| "beta workspace missing".to_owned())?;
+    require(
+        alpha_snapshot
+            .files
+            .iter()
+            .all(|file| file.path == "alpha.txt")
+            && beta_snapshot
+                .files
+                .iter()
+                .all(|file| file.path == "beta.txt"),
+        "OPFS workspaces were not isolated",
+    )?;
+    sandbox_embedded::opfs::with_workspace_lock("alpha", async {
+        sandbox_embedded::opfs::read_workspace_with_limits("alpha", limits).await
+    })
+    .await
+    .map_err(error)?;
+    require(
+        sandbox_embedded::opfs::read_workspace_with_limits("../escape", limits)
+            .await
+            .is_err(),
+        "invalid workspace id was accepted",
+    )?;
+    sandbox_embedded::opfs::clear_workspace("alpha")
+        .await
+        .map_err(error)?;
+    require(
+        sandbox_embedded::opfs::read_workspace_with_limits("alpha", limits)
+            .await
+            .map_err(error)?
+            .is_none()
+            && sandbox_embedded::opfs::read_workspace_with_limits("beta", limits)
+                .await
+                .map_err(error)?
+                .is_some(),
+        "workspace clear was not isolated",
+    )?;
+    sandbox_embedded::opfs::clear_workspace("beta")
+        .await
+        .map_err(error)?;
+
     sandbox_embedded::opfs::write_fs(fs.as_ref(), limits)
         .await
         .map_err(error)?;
