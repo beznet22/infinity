@@ -106,6 +106,23 @@ pub async fn run_api_scenarios(phase: String) -> Result<String, wasm_bindgen::Js
                 Ok("direct OPFS transport round trip in a dedicated worker".to_owned())
             })
             .await;
+        report
+            .check_async("opfs_error_classification", async {
+                set_snapshot_collision(true).await?;
+                let read = sandbox_embedded::opfs::read().await;
+                let clear = sandbox_embedded::opfs::clear().await;
+                set_snapshot_collision(false).await?;
+                crate::report::require(
+                    read.is_err(),
+                    "a snapshot path of the wrong type was reported as absence",
+                )?;
+                crate::report::require(
+                    clear.is_err(),
+                    "clear ignored a non-NotFound removal failure",
+                )?;
+                Ok("non-NotFound OPFS read and clear failures propagate".to_owned())
+            })
+            .await;
         return serde_json::to_string(&report)
             .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()));
     }
@@ -132,4 +149,25 @@ pub async fn run_api_scenarios(phase: String) -> Result<String, wasm_bindgen::Js
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
     serde_json::to_string(&report)
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+#[cfg(target_family = "wasm")]
+async fn set_snapshot_collision(create: bool) -> Result<(), String> {
+    let source = format!(
+        r#"(async () => {{
+            const root = await navigator.storage.getDirectory();
+            await root.removeEntry("sandbox-v1.snap", {{ recursive: true }}).catch((error) => {{
+                if (error.name !== "NotFoundError") throw error;
+            }});
+            if ({create}) {{
+                const collision = await root.getDirectoryHandle("sandbox-v1.snap", {{ create: true }});
+                await collision.getFileHandle("child", {{ create: true }});
+            }}
+        }})()"#
+    );
+    let promise = js_sys::eval(&source).map_err(|error| format!("{error:?}"))?;
+    wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
 }

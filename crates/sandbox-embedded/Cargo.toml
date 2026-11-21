@@ -70,6 +70,7 @@ cap-std = "4"
 # filesystem itself stays synchronous by design.
 web-sys = { version = "0.3", features = [
     "Blob",
+    "DomException",
     "File",
     "FileSystemDirectoryHandle",
     "FileSystemFileHandle",

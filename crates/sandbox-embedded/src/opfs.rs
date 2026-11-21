@@ -79,8 +79,11 @@ pub async fn clear() -> Result<(), SandboxError> {
     let Some(root) = directory().await? else {
         return Ok(());
     };
-    let _ = root.remove_entry(SNAPSHOT_FILE).await;
-    Ok(())
+    match root.remove_entry(SNAPSHOT_FILE).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_not_found(&error) => Ok(()),
+        Err(error) => Err(transport("clear", error)),
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -119,17 +122,31 @@ async fn open_file(create: bool) -> Result<Option<web_sys::FileSystemFileHandle>
     options.set_create(create);
     let promise = root.get_file_handle_with_options(SNAPSHOT_FILE, &options);
     match wasm_bindgen_futures::JsFuture::from(promise).await {
-        Ok(value) => Ok(value.dyn_into::<web_sys::FileSystemFileHandle>().ok()),
+        Ok(value) => value
+            .dyn_into::<web_sys::FileSystemFileHandle>()
+            .map(Some)
+            .map_err(|error| transport("open file handle", error)),
         // `NotFoundError` is the ordinary "nothing written yet" case, not a
         // failure — a first run must not look like a broken one.
-        Err(_) if !create => Ok(None),
+        Err(error) if !create && is_not_found(&error) => Ok(None),
         Err(error) => Err(transport("open", error)),
     }
 }
 
 #[cfg(target_family = "wasm")]
+fn is_not_found(error: &wasm_bindgen::JsValue) -> bool {
+    error
+        .dyn_ref::<web_sys::DomException>()
+        .is_some_and(|exception| exception.name() == "NotFoundError")
+}
+
+#[cfg(target_family = "wasm")]
 fn transport(step: &str, error: wasm_bindgen::JsValue) -> SandboxError {
-    let message = error.as_string().unwrap_or_else(|| format!("{error:?}"));
+    let message = error
+        .dyn_ref::<web_sys::DomException>()
+        .map(|exception| format!("{}: {}", exception.name(), exception.message()))
+        .or_else(|| error.as_string())
+        .unwrap_or_else(|| format!("{error:?}"));
     SandboxError::Other(format!("opfs: {step} failed: {message}"))
 }
 
