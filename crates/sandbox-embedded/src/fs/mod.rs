@@ -1,9 +1,9 @@
 //! A jailed, session-scoped virtual filesystem.
 //!
-//! Two implementations, one trait: `MemoryFs` for the browser (backed by `vfs`,
-//! hydrated from and flushed to OPFS by the host) and `CapFs` for native
-//! targets (backed by `cap-std`, so isolation is enforced by descriptors rather
-//! than by string comparison).
+//! Two implementations, one trait: `MemoryFs` for the browser (an in-crate
+//! sorted tree, hydrated from and flushed to OPFS by the host) and `CapFs` for
+//! native targets (backed by `cap-std`, so isolation is enforced by descriptors
+//! rather than by string comparison).
 //!
 //! Every path is resolved through [`SandboxPath`], which is the only place a
 //! caller-supplied string becomes a filesystem path. That is deliberate: a

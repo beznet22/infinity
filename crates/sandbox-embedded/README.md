@@ -8,10 +8,10 @@ jj-or-git worktree, this crate gives it a jailed virtual filesystem, an in-proce
 dispatcher, and an optional JavaScript runtime. Both implement the same
 [`sandbox-core`](../sandbox-core/src/sandbox.rs) traits, so a host can swap one for the other.
 
-**Status:** works and is tested (131 tests, clippy clean on `x86_64`, `aarch64-linux-android` and
-`wasm32`). **Not wired into any product yet** — nothing registers its tools and no host publishes a
-`sandbox` capability. See [PARITY.md](./PARITY.md) for the contract-by-contract comparison with
-`sandbox-local` and the honest list of what is absent.
+**Status:** works and is tested (158 unit and integration tests, clippy clean on `x86_64`,
+`aarch64-linux-android` and `wasm32`). `infinity-wasm` hosts it through `BrowserSandbox`; no product
+registers its tools as a `sandbox` capability yet. See [PARITY.md](./PARITY.md) for the
+contract-by-contract comparison with `sandbox-local` and the honest list of what is absent.
 
 ---
 
@@ -114,7 +114,7 @@ jq is not available in this build (the `jq` feature is off)
 ### `SandboxFs`
 
 [`src/fs/mod.rs`](./src/fs/mod.rs) — the only filesystem the crate uses. Two implementations:
-`CapFs` (native, via `cap-std`) and `MemoryFs` (wasm, via `vfs`).
+`CapFs` (native, via `cap-std`) and `MemoryFs` (wasm, the in-crate sorted tree).
 
 ```rust
 pub trait SandboxFs: Send + Sync {
@@ -336,14 +336,22 @@ pub async fn write_incremental_workspace(workspace: &str, fs: &MemoryFs, limits:
     -> Result<IncrementalCommit, SandboxError>;
 pub async fn clear_workspace(workspace: &str) -> Result<(), SandboxError>;
 pub async fn with_workspace_lock<T, F>(workspace: &str, operation: F) -> Result<T, SandboxError>;
+pub async fn storage_health() -> Result<StorageHealth, SandboxError>;
+pub async fn request_persistence() -> Result<bool, SandboxError>;
 ```
 
 `wasm` reads and writes through `navigator.storage.getDirectory()`. Workspaces are validated and
 physically namespaced under `sandbox-v2/workspaces/<id>`; the unnamespaced API retains the historical
 default layout for migration. Incremental commits reuse content-addressed blobs, publish the manifest
-last, remove stale blobs, and run under application Web Locks. File writers request exclusive mode.
-**A native build returns a typed error** — a desktop host has a real filesystem, and a silent
-`Ok(())` would hide a wiring mistake.
+last, and run under application Web Locks. File writers request exclusive mode. The previous manifest
+is retained as a fallback until the next successful commit rotates it, and its blobs are retained for
+the same generation. A quota failure returns `SandboxError::StorageQuota` and leaves the prior
+readable generation intact; partial new blobs are removed.
+
+`storage_health()` exposes the origin's approximate `usage`/`quota` and `persisted` state.
+`request_persistence()` asks for best-effort persistent storage and returns a typed error where the
+host does not expose the API. **A native build returns a typed error for all OPFS operations** — a
+desktop host has a real filesystem, and a silent `Ok(())` would hide a wiring mistake.
 
 `read()` returns `None` when nothing has been written yet, because a first run must not look like a
 failure. Non-`NotFound` DOM/cast/removal failures propagate.
@@ -397,6 +405,11 @@ Every call resolves through [`resolve`](#resolve--sandboxpath), so an untrusted 
 anything outside the sandbox. `RuntimeLimits` is what makes `while (true) {}` terminate rather than
 stall a worker — a test asserts exactly that.
 
+The contract is deliberately **cooperative trusted code**, published as
+`CODE_RUNTIME_ISOLATION = "cooperative-trusted-code"`. Boa has loop/recursion/stack limits but no
+per-context heap quota or forced cancellation. A host that must run hostile code needs a separately
+supervised worker/process, and must not describe this runtime as a memory sandbox.
+
 ### `vcs`
 
 [`src/vcs/`](./src/vcs/) — feature `vcs`. **Real git**, not a lookalike.
@@ -424,14 +437,21 @@ impl<'a> ObjectStore<'a> {
 | Path | Holds |
 |---|---|
 | `.git/objects/xx/yyyy…` | `zlib("<type> <len>\0" + body)`, named by its SHA-1 |
+| `.git/index` | Git index v2: staged object ids, modes, sizes, name flags and SHA-1 trailer |
 | `.git/refs/heads/<name>` | a hex commit id |
 | `.git/HEAD` | `ref: refs/heads/main` |
 | `.jj/sandbox-v1.json` | change ids, bookmarks, a bounded op log |
 
+`git add` writes the staged blob and records its object id in `.git/index`; `git commit` builds the
+tree from those staged ids, so later working-copy edits do not enter the commit. The old private JSON
+index is migrated on first use.
+
 **The interop claim is tested, not asserted.** `real_git_reads_what_the_object_store_wrote` builds a
 repository through this API, then runs the actual `git` binary against it and asserts it prints the
-commit message. A blob of `hello\n` hashes to `ce013625…464a`, which is git's published constant and
-is asserted directly.
+commit message. `git_commits_only_staged_paths` runs `git status --short` against the sandbox index
+and verifies the exact staged/unstaged states; `git_commits_the_staged_blob_not_later_edits` verifies the
+committed blob rather than the working copy. A blob of `hello\n` hashes to `ce013625…464a`, git's
+published constant.
 
 Commands:
 
@@ -488,12 +508,20 @@ string check.
 ## Testing
 
 ```bash
-cargo test  -p sandbox-embedded                          # 156 unit tests + integration suites
-cargo test  -p sandbox-embedded --no-default-features    # the browser build, 125 unit tests
+cargo test  -p sandbox-embedded                          # 158 unit tests + integration suites
+cargo test  -p sandbox-embedded --no-default-features    # the browser build, 126 unit tests
 cargo clippy -p sandbox-embedded --all-targets -- -D warnings
 cargo check -p sandbox-embedded --target wasm32-unknown-unknown --no-default-features
 cargo check -p sandbox-embedded --target aarch64-linux-android --lib
+crates/sandbox-embedded/examples/api_scenarios/scripts/run-desktop.bash
+SANDBOX_API_WASM_MODE=matrix \
+  crates/sandbox-embedded/examples/api_scenarios/scripts/run-wasm.bash
 ```
+
+The browser matrix runs the full suite in Chromium and Firefox, the non-OPFS core in WebKit builds
+without `StorageManager`, and two-page Web Lock contention in all three. Chromium additionally
+proves quota failure preservation through the DevTools quota override. Set
+`SANDBOX_ANDROID_SERIAL=<serial>` with `run-android.bash <serial>` for the physical-device leg.
 
 `tests/parity.rs` drives the real RAP HTTP server — the same protocol
 [`sandbox-local`'s suite](../sandbox-local/tests) uses — so the assertions are about the contract
@@ -537,8 +565,8 @@ looks like success is the failure mode this crate is built to avoid.
 
 | File | Lines | Holds |
 |---|---|---|
-| [`src/lib.rs`](./src/lib.rs) | 87 | wiring, re-exports, `BACKEND_ID`, `has_code_runtime()` |
-| [`src/fs/mod.rs`](./src/fs/mod.rs) | 642 | `SandboxFs`, `resolve`, `SandboxPath`, `CapFs` |
+| [`src/lib.rs`](./src/lib.rs) | 100 | wiring, re-exports, backend and isolation capabilities |
+| [`src/fs/mod.rs`](./src/fs/mod.rs) | 717 | `SandboxFs`, `resolve`, `SandboxPath`, `CapFs` |
 | [`src/fs/wasm.rs`](./src/fs/wasm.rs) | 461 | `MemoryFs`, dirty tracking, staged restore |
 | [`src/dispatch/mod.rs`](./src/dispatch/mod.rs) | 467 | `Shell`, `CommandOutput`, pipeline and redirect |
 | [`src/dispatch/parse.rs`](./src/dispatch/parse.rs) | 380 | quote/escape-aware splitting, option and redirect parsing |
@@ -552,15 +580,15 @@ looks like success is the failure mode this crate is built to avoid.
 | [`src/limits.rs`](./src/limits.rs) | 18 | shell/script resource budgets |
 | [`src/snapshot/mod.rs`](./src/snapshot/mod.rs) | 365 | snapshot model, limits, bounded capture |
 | [`src/snapshot/codec.rs`](./src/snapshot/codec.rs) | 904 | v2 streaming codec, CRC, incremental decoder |
-| [`src/opfs.rs`](./src/opfs.rs) | 1008 | async transport, namespaces, Web Locks, incremental commits |
+| [`src/opfs.rs`](./src/opfs.rs) | 1228 | async transport, health/quota, namespaces, Web Locks, incremental commits |
 | [`src/segments.rs`](./src/segments.rs) | 206 | `DisplaySegment` producers, base64, image/binary detection |
 | [`src/js.rs`](./src/js.rs) | 461 | `boa_engine`, cooperative `RuntimeLimits`, host globals |
 | [`src/vcs/objects.rs`](./src/vcs/objects.rs) | 394 | loose objects, validated refs, trees |
-| [`src/vcs/commit.rs`](./src/vcs/commit.rs) | 194 | tree walk, selected-path trees, commit object |
-| [`src/vcs/commands.rs`](./src/vcs/commands.rs) | 1040 | staged Git index and jj views |
-| [`tests/parity.rs`](./tests/parity.rs) | 400 | the contract, driven through RAP |
+| [`src/vcs/commit.rs`](./src/vcs/commit.rs) | 248 | tree walk, staged-id trees, commit object |
+| [`src/vcs/commands.rs`](./src/vcs/commands.rs) | 1282 | Git index v2, staging, commits and jj views |
+| [`tests/parity.rs`](./tests/parity.rs) | 454 | the contract, driven through RAP and real `git` |
 | [`tests/harness/mod.rs`](./tests/harness/mod.rs) | 314 | owned server, callback channel, fixture |
-| [`PARITY.md`](./PARITY.md) | 303 | contract-by-contract comparison with `sandbox-local` |
+| [`PARITY.md`](./PARITY.md) | 306 | contract-by-contract comparison with `sandbox-local` |
 
 The four largest modules are the OPFS transport, snapshot codec, VCS command table, and command
 router; each is grouped by responsibility rather than split into artificial files.

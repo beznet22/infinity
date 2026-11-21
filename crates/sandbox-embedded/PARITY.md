@@ -218,9 +218,10 @@ corrupt buffer is refused.
 Capture holds a per-workspace read lease from index through the last chunk; mutations take the
 write lease, so a snapshot is point-in-time rather than a mixture of concurrent versions. The
 browser store uses validated workspace IDs (`sandbox-v2/workspaces/<id>`), content-addressed blobs,
-a manifest-last incremental commit, stale-blob cleanup, application Web Locks, and exclusive
-writable streams. Empty directories are preserved, and staged restore keeps the old tree on any
-failure.
+a manifest-last incremental commit with a previous-manifest fallback, one-generation rollback blob
+retention, application Web Locks, and exclusive writable streams. Quota failures are typed and leave
+the previous readable generation intact. Empty directories are preserved, and staged restore keeps
+the old tree on any failure.
 
 `CapFs::open_in(data_dir)` is the native constructor a Tauri host calls; it places the sandbox at
 `<data_dir>/agent_workspace`, so the name is defined once instead of invented per host.
@@ -247,12 +248,14 @@ objects in the standard layout, refs, and trees, written with `gix-object` + `gi
 |---|---|
 | `objects.rs` — blobs, trees, refs, `HEAD` | ✅ `git hash-object --stdin` of `hello\n` is `ce013625…464a`, and the test asserts that constant |
 | `commit.rs` — tree walk + commit object | ✅ skips `.git`, sorts directories as git sorts them |
-| `commands.rs` — `git init/status/add/commit/log/diff`, `jj init/st/diff/describe/log/new/bookmark/undo` | ✅ routed in the dispatcher; `git add` records a real staged snapshot |
+| `commands.rs` — `git init/status/add/commit/log/diff`, `jj init/st/diff/describe/log/new/bookmark/undo` | ✅ routed; `git add` writes `.git/index` v2 plus staged blobs, and real `git status` reads it |
 | `.jj/sandbox-v1.json` — change ids, bookmarks, view snapshots, bounded op log | ✅ undo restores the full view, IDs are monotonic, and `jj new` creates the working-copy commit |
 
 **The interop claim is tested, not asserted.** `real_git_reads_what_the_object_store_wrote`
 runs the actual `git` binary against a sandbox this crate wrote and asserts it prints the commit
-message. If the framing, the zlib stream or the ref layout were wrong, that test fails.
+message. `git_commits_only_staged_paths` runs real `git status --short` against `.git/index`, and
+`git_commits_the_staged_blob_not_later_edits` proves later edits do not enter the commit. If the
+framing, zlib stream, index encoding or ref layout were wrong, those tests fail.
 
 Measured cost: **51,728 bytes gzip** on wasm with the whole pipeline reachable. Feature `vcs`,
 on by default.
