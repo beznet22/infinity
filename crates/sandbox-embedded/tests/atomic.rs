@@ -36,6 +36,55 @@ fn native_writes_are_atomic_under_a_disk_limit() {
 }
 
 #[test]
+fn concurrent_appends_do_not_lose_payloads() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("bug: concurrent append fixture");
+    let fs: Arc<dyn SandboxFs> =
+        Arc::new(sandbox_embedded::fs::CapFs::open(dir.path()).expect("bug: open append sandbox"));
+    let path = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "append.log")
+        .expect("bug: resolve append path");
+    fs.write(&path, b"").expect("bug: initialize append file");
+
+    let barrier = Arc::new(Barrier::new(8));
+    let mut threads = Vec::new();
+    for thread in 0..8 {
+        let fs = Arc::clone(&fs);
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            for sequence in 0..100 {
+                let line = format!("thread-{thread}-{sequence}\n");
+                fs.append(&path, line.as_bytes())
+                    .expect("bug: concurrent append");
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().expect("bug: append thread panicked");
+    }
+
+    let contents = fs.read(&path).expect("bug: read append log");
+    let text = String::from_utf8(contents).expect("bug: append log is UTF-8");
+    let mut counts = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split('-');
+        let marker = parts.next().expect("bug: append line marker");
+        assert_eq!(marker, "thread");
+        let thread = parts
+            .next()
+            .expect("bug: append line thread")
+            .parse::<usize>()
+            .expect("bug: append thread number");
+        *counts.entry(thread).or_insert(0usize) += 1;
+    }
+    assert_eq!(counts.len(), 8);
+    assert!(counts.values().all(|count| *count == 100), "{counts:?}");
+}
+
+#[test]
 fn native_write_limit_child() {
     let Ok(root) = std::env::var("SANDBOX_ATOMIC_CHILD_ROOT") else {
         return;

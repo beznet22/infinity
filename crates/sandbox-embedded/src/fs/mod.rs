@@ -156,6 +156,9 @@ pub trait SandboxFs: Send + Sync {
     /// Write a whole file, creating parent directories.
     fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
 
+    /// Append bytes at the current end of a file, creating it if absent.
+    fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError>;
+
     /// Create a file, failing if it already exists.
     ///
     /// The existence test and the creation must be one operation, so two
@@ -288,6 +291,20 @@ mod native {
             }
             let parent = self.parent_dir(&relative)?;
             parent.atomic_write(Self::file_name(&relative)?, contents)?;
+            Ok(())
+        }
+
+        fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let relative = path.as_relative();
+            if let Some(parent) = std::path::Path::new(&relative).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.dir.create_dir_all(parent)?;
+            }
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.write(true).append(true).create(true);
+            let mut file = self.dir.open_with(&relative, &options)?;
+            file.write_all(contents)?;
             Ok(())
         }
 

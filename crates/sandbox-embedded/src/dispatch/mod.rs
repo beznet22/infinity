@@ -178,25 +178,15 @@ impl<'a> Shell<'a> {
 
     /// Send a command's output to a file, as `>` or `>>` asks.
     fn apply_redirect(&self, redirect: Redirect, mut output: CommandOutput) -> CommandOutput {
-        // `>>` keeps what is there; `>` starts from nothing. The variant is
-        // inspected before `path` moves, so there is no partial move to borrow
-        // around.
-        let append = matches!(redirect, Redirect::Append(_));
-        if let Redirect::Truncate(path) | Redirect::Append(path) = redirect {
-            let existing = if append && self.fs.exists(&path) {
-                self.fs
-                    .read(&path)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let combined = format!("{existing}{}", output.stdout);
-            if let Err(error) = self.fs.write(&path, combined.as_bytes()) {
-                return CommandOutput::fail(format!("cannot write {path}: {error}"));
-            }
-            output.stdout.clear();
+        let outcome = match redirect {
+            Redirect::None => return output,
+            Redirect::Truncate(path) => self.fs.write(&path, output.stdout.as_bytes()),
+            Redirect::Append(path) => self.fs.append(&path, output.stdout.as_bytes()),
+        };
+        if let Err(error) = outcome {
+            return CommandOutput::fail(format!("cannot write redirect target: {error}"));
         }
+        output.stdout.clear();
         output
     }
 
@@ -325,6 +315,35 @@ mod tests {
             assert!(!output.success(), "{line} unexpectedly succeeded");
             assert!(!output.stderr.is_empty(), "{line} had no error message");
         }
+    }
+
+    #[test]
+    fn append_preserves_arbitrary_bytes() {
+        let (fs, _dir) = memory();
+        fs.write(&at("binary.dat"), &[0xff, b'\n'])
+            .expect("bug: write binary prefix");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("echo tail >> binary.dat");
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(
+            fs.read(&at("binary.dat")).expect("bug: read appended file"),
+            [0xff, b'\n', b't', b'a', b'i', b'l', b'\n']
+        );
+        let output = shell.run("printf tee | tee -a binary.dat | tee -a binary.dat");
+        assert!(output.success(), "{}", output.stderr);
+        let bytes = fs.read(&at("binary.dat")).expect("bug: read tee output");
+        assert_eq!(&bytes[..2], &[0xff, b'\n']);
+        assert!(bytes.ends_with(b"teetee"), "{bytes:?}");
+    }
+
+    #[test]
+    fn append_to_a_directory_is_an_error_without_side_effects() {
+        let (fs, _dir) = memory();
+        fs.create_dir_all(&at("dir")).expect("bug: mkdir");
+        let mut shell = Shell::new(fs.as_ref());
+        let output = shell.run("echo data >> dir");
+        assert!(!output.success());
+        assert!(fs.is_dir(&at("dir")));
     }
 
     #[test]

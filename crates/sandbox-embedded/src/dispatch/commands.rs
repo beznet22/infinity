@@ -405,29 +405,16 @@ fn tee(state: &mut ShellState<'_>, args: &[String], stdin: &str) -> CommandOutpu
             Ok(path) => path,
             Err(error) => return CommandOutput::fail(error.to_string()),
         };
-        let existing = if append {
-            match state.fs.read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if !state.fs.exists(&path) && is_not_found(&error) => Vec::new(),
-                Err(error) => return CommandOutput::fail(format!("tee: {arg}: {error}")),
-            }
+        let outcome = if append {
+            state.fs.append(&path, stdin.as_bytes())
         } else {
-            Vec::new()
+            state.fs.write(&path, stdin.as_bytes())
         };
-        let mut combined = existing;
-        combined.extend_from_slice(stdin.as_bytes());
-        if let Err(error) = state.fs.write(&path, &combined) {
+        if let Err(error) = outcome {
             return CommandOutput::fail(format!("tee: {arg}: {error}"));
         }
     }
     CommandOutput::ok(stdin.to_owned())
-}
-
-fn is_not_found(error: &SandboxError) -> bool {
-    matches!(
-        error,
-        SandboxError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
-    )
 }
 
 fn basename(args: &[String]) -> Result<String, SandboxError> {

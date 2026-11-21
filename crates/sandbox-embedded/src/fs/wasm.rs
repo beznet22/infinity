@@ -175,6 +175,22 @@ impl SandboxFs for MemoryFs {
         Ok(())
     }
 
+    fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        let key = key(path);
+        let mut state = self.write_state()?;
+        if state.directories.contains(&key) {
+            return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
+        }
+        create_parents(&mut state, &key)?;
+        state
+            .files
+            .entry(key.clone())
+            .or_default()
+            .extend_from_slice(contents);
+        state.mark_written(key);
+        Ok(())
+    }
+
     fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
         let key = key(path);
         let mut state = self.write_state()?;
