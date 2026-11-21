@@ -230,10 +230,18 @@ fn install(context: &mut Context, handle: HostHandle) -> Result<(), SandboxError
     Ok(())
 }
 
-fn argument(args: &[JsValue], index: usize, context: &mut Context) -> Option<String> {
-    args.get(index)
-        .and_then(|value| value.to_string(context).ok())
-        .map(|text| text.to_std_string_escaped())
+fn argument(
+    args: &[JsValue],
+    index: usize,
+    context: &mut Context,
+) -> Result<Option<String>, JsError> {
+    let Some(value) = args.get(index) else {
+        return Ok(None);
+    };
+    value
+        .to_string(context)
+        .map(|text| Some(text.to_std_string_escaped()))
+        .map_err(|error| fail(format!("cannot convert argument {index}: {error}")))
 }
 
 fn fail(message: impl Into<String>) -> JsError {
@@ -249,7 +257,7 @@ fn cwd_of(handle: &HostHandle) -> Result<String, JsError> {
 }
 
 fn read(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let Some(name) = argument(args, 0, context) else {
+    let Some(name) = argument(args, 0, context)? else {
         return Err(fail("fs.read: missing path"));
     };
     let path = resolve(&cwd_of(handle)?, &name).map_err(|e| fail(e.to_string()))?;
@@ -266,9 +274,11 @@ fn read(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<
 }
 
 fn write(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let (Some(name), Some(contents)) = (argument(args, 0, context), argument(args, 1, context))
-    else {
-        return Err(fail("fs.write: expected a path and contents"));
+    let Some(name) = argument(args, 0, context)? else {
+        return Err(fail("fs.write: missing path"));
+    };
+    let Some(contents) = argument(args, 1, context)? else {
+        return Err(fail("fs.write: missing contents"));
     };
     if contents.len() > handle.limits.max_io_bytes {
         return Err(fail(format!(
@@ -285,7 +295,7 @@ fn write(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result
 }
 
 fn list(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let name = argument(args, 0, context).unwrap_or_else(|| ".".to_owned());
+    let name = argument(args, 0, context)?.unwrap_or_else(|| ".".to_owned());
     let path = resolve(&cwd_of(handle)?, &name).map_err(|e| fail(e.to_string()))?;
     let entries = handle.fs.list(&path).map_err(|e| fail(e.to_string()))?;
     if entries.len() > crate::limits::MAX_WALK_ENTRIES {
@@ -302,7 +312,7 @@ fn list(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<
 }
 
 fn exec(handle: &HostHandle, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let Some(line) = argument(args, 0, context) else {
+    let Some(line) = argument(args, 0, context)? else {
         return Err(fail("shell.exec: missing command"));
     };
     if line.len() > handle.limits.max_io_bytes {

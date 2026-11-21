@@ -95,11 +95,19 @@ impl MetadataStore for EmbeddedMetadataStore {
                     continue;
                 }
                 let path = resolve(&dir.as_virtual(), &entry.name)?;
-                if let Ok(bytes) = fs.read(&path)
-                    && let Ok(state) = serde_json::from_slice(&bytes)
-                {
-                    states.push(state);
-                }
+                let bytes = fs.read(&path).map_err(|error| {
+                    SandboxError::MetadataError(format!(
+                        "cannot read {}: {error}",
+                        path.as_virtual()
+                    ))
+                })?;
+                let state = serde_json::from_slice(&bytes).map_err(|error| {
+                    SandboxError::MetadataError(format!(
+                        "cannot parse {}: {error}",
+                        path.as_virtual()
+                    ))
+                })?;
+                states.push(state);
             }
             Ok(states)
         })
@@ -110,7 +118,7 @@ impl MetadataStore for EmbeddedMetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::tests_support::memory;
+    use crate::fs::tests_support::{at, memory};
     use sandbox_core::types::SandboxMode;
 
     fn state(thread: &str) -> RepoState {
@@ -170,6 +178,22 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn list_all_reports_corrupt_metadata_instead_of_skipping_it() {
+        let (fs, _dir) = memory();
+        let shared: Arc<dyn SandboxFs> = Arc::from(fs);
+        let store = EmbeddedMetadataStore::new(Arc::clone(&shared));
+        store.put(&state("good")).await.expect("put");
+        shared
+            .write(&at(".infinity/metadata/corrupt.json"), b"{not json")
+            .expect("write corrupt metadata");
+        let error = store
+            .list_all()
+            .await
+            .expect_err("corrupt metadata was silently skipped");
+        assert!(error.to_string().contains("corrupt.json"), "{error}");
     }
 
     #[tokio::test]

@@ -27,9 +27,14 @@ pub struct EmbeddedExecutor {
 impl EmbeddedExecutor {
     /// Create an executor over a filesystem, rooted at its sandbox root.
     pub fn new(fs: Arc<dyn SandboxFs>) -> Self {
+        Self::with_cwd(fs, crate::fs::SANDBOX_ROOT)
+    }
+
+    /// Create an executor rooted at a scoped workspace directory.
+    pub fn with_cwd(fs: Arc<dyn SandboxFs>, cwd: impl Into<String>) -> Self {
         Self {
             fs,
-            cwd: crate::fs::SANDBOX_ROOT.to_owned(),
+            cwd: cwd.into(),
         }
     }
 
@@ -68,9 +73,23 @@ impl EmbeddedExecutor {
         contents: &[u8],
     ) -> Result<Vec<rap_protocol::DisplaySegment>, SandboxError> {
         let resolved = resolve(&self.cwd, path)?;
-        let before = self.fs.read(&resolved).unwrap_or_default();
-        let before = String::from_utf8_lossy(&before).into_owned();
+        let before = match self.fs.read(&resolved) {
+            Ok(bytes) => Some(bytes),
+            Err(SandboxError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         self.fs.write(&resolved, contents)?;
+        if before
+            .as_deref()
+            .is_some_and(|bytes| std::str::from_utf8(bytes).is_err())
+            || std::str::from_utf8(contents).is_err()
+        {
+            return Ok(crate::segments::read_segments(
+                &resolved.as_virtual(),
+                contents,
+            ));
+        }
+        let before = String::from_utf8_lossy(before.as_deref().unwrap_or_default()).into_owned();
         let after = String::from_utf8_lossy(contents).into_owned();
 
         Ok(
@@ -260,6 +279,33 @@ mod tests {
                 .fs()
                 .exists(&crate::fs::tests_support::at("cwd-side-effect"))
         );
+    }
+
+    #[test]
+    fn binary_writes_are_summaries_and_directory_writes_fail() {
+        let (executor, _dir) = executor();
+        let segments = executor
+            .write_segments("data.bin", &[0xff, 0x00, 0xfe])
+            .expect("bug: binary write failed");
+        assert!(matches!(
+            &segments[0],
+            rap_protocol::DisplaySegment::Text(text)
+                if text == "<3 bytes of binary data>"
+        ));
+        assert_eq!(
+            executor
+                .fs()
+                .read(&crate::fs::tests_support::at("data.bin"))
+                .expect("bug: read"),
+            [0xff, 0x00, 0xfe]
+        );
+
+        executor
+            .fs()
+            .create_dir_all(&crate::fs::tests_support::at("dir"))
+            .expect("bug: mkdir");
+        assert!(executor.write_segments("dir", b"nope").is_err());
+        assert!(executor.fs().is_dir(&crate::fs::tests_support::at("dir")));
     }
 
     #[tokio::test]
