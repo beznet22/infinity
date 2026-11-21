@@ -131,13 +131,23 @@ impl<'a> ObjectStore<'a> {
         std::io::Read::read_to_end(&mut decoder, &mut framed).map_err(|error| {
             SandboxError::Other(format!("git: object {id} is corrupt: {error}"))
         })?;
-        // Strip `<type> <len>\0`.
-        match framed.iter().position(|byte| *byte == 0) {
-            Some(end) => Ok(framed[end + 1..].to_vec()),
-            None => Err(SandboxError::Other(format!(
-                "git: object {id} has no header terminator"
-            ))),
+        if hash(&framed) != id {
+            return Err(SandboxError::Other(format!(
+                "git: object {id} checksum does not match"
+            )));
         }
+        let (_kind, size, header_len) =
+            gix_object::decode::loose_header(&framed).map_err(|error| {
+                SandboxError::Other(format!("git: object {id} has a bad header: {error}"))
+            })?;
+        let payload = &framed[header_len..];
+        if payload.len() as u64 != size {
+            return Err(SandboxError::Other(format!(
+                "git: object {id} declares {size} bytes but contains {}",
+                payload.len()
+            )));
+        }
+        Ok(payload.to_vec())
     }
 
     fn object_path(&self, id: ObjectId) -> Result<SandboxPath, SandboxError> {
@@ -158,10 +168,13 @@ impl<'a> ObjectStore<'a> {
         if !self.fs.exists(&path) {
             return Ok(None);
         }
-        let text = String::from_utf8_lossy(&self.fs.read(&path)?)
-            .trim()
-            .to_owned();
-        Ok(ObjectId::from_hex(text.as_bytes()).ok())
+        let bytes = self.fs.read(&path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| SandboxError::Other(format!("git: ref {name} is not UTF-8")))?
+            .trim_end_matches(['\n', '\r']);
+        ObjectId::from_hex(text.as_bytes())
+            .map(Some)
+            .map_err(|_| SandboxError::Other(format!("git: ref {name} is corrupt: {text:?}")))
     }
 
     /// The ref `HEAD` names, as `refs/heads/...`.
@@ -170,10 +183,19 @@ impl<'a> ObjectStore<'a> {
         if !self.fs.exists(&path) {
             return Ok(None);
         }
-        let text = String::from_utf8_lossy(&self.fs.read(&path)?)
-            .trim()
-            .to_owned();
-        Ok(text.strip_prefix("ref: ").map(str::to_owned))
+        let bytes = self.fs.read(&path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| SandboxError::Other("git: HEAD is not UTF-8".to_owned()))?
+            .trim_end_matches(['\n', '\r']);
+        let name = text
+            .strip_prefix("ref: ")
+            .ok_or_else(|| SandboxError::Other(format!("git: HEAD is corrupt: {text:?}")))?;
+        if name.is_empty() {
+            return Err(SandboxError::Other(
+                "git: HEAD names an empty ref".to_owned(),
+            ));
+        }
+        Ok(Some(name.to_owned()))
     }
 
     /// The commit `HEAD` resolves to, if the branch has one.
@@ -276,6 +298,53 @@ mod tests {
         let first = store.write_blob(b"same").expect("first");
         let second = store.write_blob(b"same").expect("second");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn corrupt_objects_and_refs_are_typed_errors() {
+        use std::io::Write as _;
+
+        let (fs, _dir) = memory();
+        let store = ObjectStore::init(fs.as_ref(), &at(".")).expect("init");
+        let blob = store.write_blob(b"hello\n").expect("blob");
+        let path = store.object_path(blob).expect("object path");
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"blob 6\0jello\n")
+            .expect("encode corrupt object");
+        fs.write(&path, &encoder.finish().expect("finish corrupt object"))
+            .expect("write corrupt object");
+        let error = store
+            .read_object(blob)
+            .expect_err("corrupt object accepted");
+        assert!(error.to_string().contains("checksum"), "{error}");
+
+        let mismatch = b"blob 7\0hello\n";
+        let mismatch_id = hash(mismatch);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(mismatch).expect("encode length mismatch");
+        fs.write(
+            &store.object_path(mismatch_id).expect("mismatch path"),
+            &encoder.finish().expect("finish mismatch"),
+        )
+        .expect("write length mismatch");
+        let error = store
+            .read_object(mismatch_id)
+            .expect_err("length mismatch accepted");
+        assert!(error.to_string().contains("declares"), "{error}");
+
+        store
+            .set_ref("refs/heads/main", blob)
+            .expect("set valid ref");
+        fs.write(&at(".git/refs/heads/main"), b"not-hex\n")
+            .expect("write corrupt ref");
+        let error = store
+            .get_ref("refs/heads/main")
+            .expect_err("corrupt ref treated as missing");
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        fs.write(&at(".git/HEAD"), b"garbage\n")
+            .expect("write corrupt HEAD");
+        assert!(store.head_ref().is_err());
     }
 
     #[test]

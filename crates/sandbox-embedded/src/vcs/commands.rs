@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dispatch::CommandOutput;
 use crate::fs::{SandboxFs, SandboxPath, resolve};
-use crate::vcs::commit::{Signature, write_commit, write_tree_for_selected};
+use crate::vcs::commit::{Signature, write_commit, write_tree_for, write_tree_for_selected};
 use crate::vcs::objects::{DEFAULT_REF, ObjectStore};
 
 /// `.jj`, relative to the sandbox root.
@@ -47,6 +47,25 @@ pub struct JjState {
     pub bookmarks: std::collections::BTreeMap<String, String>,
     /// Prior states, bounded, powering `jj undo`.
     pub op_log: Vec<OpEntry>,
+    /// Monotonic identifier source for working-copy changes.
+    #[serde(default)]
+    pub next_id: u64,
+    /// Current working-copy description.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// The mutable view captured before an operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JjView {
+    pub wc_change_id: ChangeId,
+    pub wc_commit_id: Option<String>,
+    pub change_map: std::collections::BTreeMap<String, String>,
+    pub bookmarks: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub next_id: u64,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// One entry in the operation log.
@@ -58,6 +77,50 @@ pub struct OpEntry {
     pub commit_id: Option<String>,
     /// The description in effect afterwards.
     pub description: String,
+    /// Complete view before the operation.
+    #[serde(default)]
+    pub before: Option<JjView>,
+}
+
+const MAX_OP_LOG: usize = 100;
+
+impl JjState {
+    fn view(&self) -> JjView {
+        JjView {
+            wc_change_id: self.wc_change_id.clone(),
+            wc_commit_id: self.wc_commit_id.clone(),
+            change_map: self.change_map.clone(),
+            bookmarks: self.bookmarks.clone(),
+            next_id: self.next_id,
+            description: self.description.clone(),
+        }
+    }
+
+    fn restore(&mut self, view: JjView) {
+        self.wc_change_id = view.wc_change_id;
+        self.wc_commit_id = view.wc_commit_id;
+        self.change_map = view.change_map;
+        self.bookmarks = view.bookmarks;
+        self.next_id = view.next_id;
+        self.description = view.description;
+    }
+
+    fn record(&mut self, operation: &str, before: JjView) {
+        self.op_log.push(OpEntry {
+            operation: operation.to_owned(),
+            commit_id: self.wc_commit_id.clone(),
+            description: self.description.clone(),
+            before: Some(before),
+        });
+        if self.op_log.len() > MAX_OP_LOG {
+            self.op_log.remove(0);
+        }
+    }
+
+    fn next_change_id(&mut self) -> ChangeId {
+        self.next_id = self.next_id.saturating_add(1);
+        ChangeId(format!("{:016x}", self.next_id))
+    }
 }
 
 impl Default for ChangeId {
@@ -90,8 +153,14 @@ impl<'a> JjStore<'a> {
         if !self.fs.exists(&path) {
             return Ok(JjState::default());
         }
-        serde_json::from_slice(&self.fs.read(&path)?)
-            .map_err(|error| SandboxError::Other(format!("jj: state is corrupt: {error}")))
+        let bytes = self.fs.read(&path)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(SandboxError::Other("jj: state exceeds 1 MiB".to_owned()));
+        }
+        let state: JjState = serde_json::from_slice(&bytes)
+            .map_err(|error| SandboxError::Other(format!("jj: state is corrupt: {error}")))?;
+        validate_jj_state(&state)?;
+        Ok(state)
     }
 
     /// Write the state.
@@ -101,6 +170,48 @@ impl<'a> JjStore<'a> {
             .map_err(|error| SandboxError::Other(format!("jj: cannot encode state: {error}")))?;
         self.fs.write(&path, &bytes)
     }
+}
+
+fn validate_jj_state(state: &JjState) -> Result<(), SandboxError> {
+    if state.wc_change_id.0.is_empty() || state.wc_change_id.0.len() > 64 {
+        return Err(SandboxError::Other(
+            "jj: working-copy change id is invalid".to_owned(),
+        ));
+    }
+    if state.description.len() > 4096 {
+        return Err(SandboxError::Other(
+            "jj: description exceeds 4096 bytes".to_owned(),
+        ));
+    }
+    if state.op_log.len() > MAX_OP_LOG {
+        return Err(SandboxError::Other(format!(
+            "jj: operation log exceeds {MAX_OP_LOG} entries"
+        )));
+    }
+    if state
+        .bookmarks
+        .iter()
+        .any(|(name, id)| name.is_empty() || id.is_empty())
+    {
+        return Err(SandboxError::Other(
+            "jj: bookmark names and targets must not be empty".to_owned(),
+        ));
+    }
+    for commit in state
+        .wc_commit_id
+        .iter()
+        .chain(state.change_map.values())
+        .chain(state.bookmarks.values())
+    {
+        gix_hash::ObjectId::from_hex(commit.as_bytes())
+            .map_err(|_| SandboxError::Other(format!("jj: invalid commit id {commit:?}")))?;
+    }
+    if state.change_map.keys().any(String::is_empty) {
+        return Err(SandboxError::Other(
+            "jj: change ids must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Run a `git` command.
@@ -115,8 +226,7 @@ fn run_git(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, San
     let root = resolve(cwd, ".")?;
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(SandboxError::Other(
-            "git: supported subcommands are init, status, diff, add, commit, log, checkout"
-                .to_owned(),
+            "git: supported subcommands are init, status, diff, add, commit, log".to_owned(),
         ));
     };
 
@@ -465,11 +575,12 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
         "init" => {
             ObjectStore::init(fs, &root)?;
             let mut state = store.load()?;
-            state.op_log.push(OpEntry {
-                operation: "init".to_owned(),
-                commit_id: None,
-                description: String::new(),
-            });
+            let before = state.view();
+            if state.next_id == 0 {
+                state.next_id = 1;
+                state.wc_change_id = ChangeId(format!("{:016x}", state.next_id));
+            }
+            state.record("init", before);
             store.save(&state)?;
             Ok(format!(
                 "Initialized jj state at {}/{JJ_STATE}\n",
@@ -507,7 +618,14 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
             }
             Ok(out)
         }
-        "describe" => describe(&store, args),
+        "describe" => {
+            let mut state = store.load()?;
+            let before = state.view();
+            let output = describe(&mut state, args)?;
+            state.record("describe", before);
+            store.save(&state)?;
+            Ok(output)
+        }
         "log" => {
             let state = store.load()?;
             if state.op_log.is_empty() {
@@ -523,12 +641,33 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
         }
         "new" => {
             let mut state = store.load()?;
-            state.wc_change_id = ChangeId(format!("c{}", state.op_log.len()));
-            state.op_log.push(OpEntry {
-                operation: "new".to_owned(),
-                commit_id: state.wc_commit_id.clone(),
-                description: String::new(),
-            });
+            let before = state.view();
+            let objects = open(&root, fs)?;
+            let tree = write_tree_for(&objects, fs, &root, true)?;
+            let parents = state
+                .wc_commit_id
+                .as_deref()
+                .map(|id| {
+                    gix_hash::ObjectId::from_hex(id.as_bytes()).map_err(|_| {
+                        SandboxError::Other(format!("jj: invalid working-copy commit {id}"))
+                    })
+                })
+                .transpose()?
+                .into_iter()
+                .collect();
+            let message = if state.description.is_empty() {
+                "working copy"
+            } else {
+                &state.description
+            };
+            let commit = write_commit(&objects, tree, parents, message, &Signature::default())?;
+            state
+                .change_map
+                .insert(state.wc_change_id.0.clone(), commit.to_string());
+            state.wc_commit_id = Some(commit.to_string());
+            state.wc_change_id = state.next_change_id();
+            state.description.clear();
+            state.record("new", before);
             store.save(&state)?;
             Ok(format!("Working copy now at: {}\n", state.wc_change_id.0))
         }
@@ -546,8 +685,23 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
                         .collect())
                 }
                 (Some("create"), Some(name)) => {
-                    let id = state.wc_commit_id.clone().unwrap_or_default();
+                    if name.is_empty()
+                        || name.starts_with('-')
+                        || name.chars().any(char::is_whitespace)
+                    {
+                        return Err(SandboxError::Other(
+                            "jj bookmark: invalid bookmark name".to_owned(),
+                        ));
+                    }
+                    let id = state.wc_commit_id.clone().ok_or_else(|| {
+                        SandboxError::Other(
+                            "jj bookmark: working copy has no commit yet; run `jj new` first"
+                                .to_owned(),
+                        )
+                    })?;
+                    let before = state.view();
                     state.bookmarks.insert(name.to_owned(), id);
+                    state.record("bookmark create", before);
                     store.save(&state)?;
                     Ok(format!("Created bookmark {name}\n"))
                 }
@@ -559,13 +713,18 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
         }
         "undo" => {
             let mut state = store.load()?;
-            match state.op_log.pop() {
-                Some(_) => {
-                    store.save(&state)?;
-                    Ok("Undid the last operation.\n".to_owned())
-                }
-                None => Err(SandboxError::Other("jj undo: nothing to undo".to_owned())),
-            }
+            let entry = state
+                .op_log
+                .pop()
+                .ok_or_else(|| SandboxError::Other("jj undo: nothing to undo".to_owned()))?;
+            let before = entry.before.ok_or_else(|| {
+                SandboxError::Other(
+                    "jj undo: this legacy operation has no captured view".to_owned(),
+                )
+            })?;
+            state.restore(before);
+            store.save(&state)?;
+            Ok("Undid the last operation.\n".to_owned())
         }
         other => Err(SandboxError::Other(format!(
             "jj: `{other}` is not implemented. Supported: init, st, diff, describe, log, new, bookmark, undo"
@@ -573,7 +732,7 @@ fn run_jj(fs: &dyn SandboxFs, cwd: &str, args: &[String]) -> Result<String, Sand
     }
 }
 
-fn describe(store: &JjStore<'_>, args: &[String]) -> Result<String, SandboxError> {
+fn describe(state: &mut JjState, args: &[String]) -> Result<String, SandboxError> {
     let message = match args.iter().position(|arg| arg == "-m") {
         Some(index) => args
             .get(index + 1)
@@ -585,13 +744,12 @@ fn describe(store: &JjStore<'_>, args: &[String]) -> Result<String, SandboxError
             ));
         }
     };
-    let mut state = store.load()?;
-    state.op_log.push(OpEntry {
-        operation: "describe".to_owned(),
-        commit_id: state.wc_commit_id.clone(),
-        description: message,
-    });
-    store.save(&state)?;
+    if message.len() > 4096 {
+        return Err(SandboxError::Other(
+            "jj describe: message exceeds 4096 bytes".to_owned(),
+        ));
+    }
+    state.description = message;
     Ok("Edits described.\n".to_owned())
 }
 
@@ -754,6 +912,113 @@ mod tests {
             .load()
             .expect("load");
         assert_eq!(after.op_log.len(), count - 1);
+    }
+
+    #[test]
+    fn jj_undo_restores_the_complete_view_and_ids_stay_unique() {
+        let (fs, _dir) = memory();
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            jj(fs.as_ref(), "/workspace", &args)
+        };
+        assert!(run(&["init"]).success());
+        assert!(run(&["describe", "-m", "first"]).success());
+        assert!(run(&["new"]).success());
+        let before = JjStore::open(fs.as_ref(), &at("."))
+            .expect("open")
+            .load()
+            .expect("load");
+        assert!(before.wc_commit_id.is_some());
+        assert!(before.description.is_empty());
+        let first_change = before.wc_change_id;
+        assert!(run(&["describe", "-m", "second"]).success());
+        assert!(run(&["undo"]).success());
+        let restored = JjStore::open(fs.as_ref(), &at("."))
+            .expect("open")
+            .load()
+            .expect("load");
+        assert_eq!(restored.wc_change_id, first_change);
+        assert!(restored.description.is_empty());
+
+        assert!(run(&["new"]).success());
+        let second = JjStore::open(fs.as_ref(), &at("."))
+            .expect("open")
+            .load()
+            .expect("load");
+        assert_ne!(first_change, second.wc_change_id);
+        assert!(run(&["bookmark", "create", "main"]).success());
+        assert_eq!(
+            JjStore::open(fs.as_ref(), &at("."))
+                .expect("open")
+                .load()
+                .expect("load")
+                .bookmarks
+                .get("main"),
+            second.wc_commit_id.as_ref()
+        );
+        assert!(run(&["undo"]).success());
+        assert!(
+            JjStore::open(fs.as_ref(), &at("."))
+                .expect("open")
+                .load()
+                .expect("load")
+                .bookmarks
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn jj_bookmarks_require_a_commit_and_history_is_bounded() {
+        let (fs, _dir) = memory();
+        jj(fs.as_ref(), "/workspace", &["init".to_owned()]);
+        let bookmark: Vec<String> = ["bookmark", "create", "main"]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let error = jj(fs.as_ref(), "/workspace", &bookmark);
+        assert!(!error.success());
+        assert!(error.stderr.contains("no commit"), "{}", error.stderr);
+
+        for index in 0..150 {
+            let args: Vec<String> = vec![
+                "describe".to_owned(),
+                "-m".to_owned(),
+                format!("message {index}"),
+            ];
+            assert!(jj(fs.as_ref(), "/workspace", &args).success());
+        }
+        let state = JjStore::open(fs.as_ref(), &at("."))
+            .expect("open")
+            .load()
+            .expect("load");
+        assert_eq!(state.op_log.len(), MAX_OP_LOG);
+    }
+
+    #[test]
+    fn jj_load_rejects_invalid_persisted_state() {
+        let (fs, _dir) = memory();
+        fs.write(
+            &at(JJ_STATE),
+            br#"{"wc_change_id":"c1","wc_commit_id":null,"change_map":{},"bookmarks":{"bad":""},"op_log":[]}"#,
+        )
+        .expect("write invalid state");
+        let error = JjStore::open(fs.as_ref(), &at("."))
+            .expect("open")
+            .load()
+            .expect_err("invalid bookmark state accepted");
+        assert!(error.to_string().contains("bookmark"), "{error}");
+
+        fs.write(
+            &at(JJ_STATE),
+            br#"{"wc_change_id":"c1","wc_commit_id":"not-a-hash","change_map":{},"bookmarks":{},"op_log":[]}"#,
+        )
+        .expect("write invalid commit");
+        assert!(
+            JjStore::open(fs.as_ref(), &at("."))
+                .expect("open")
+                .load()
+                .is_err()
+        );
     }
 
     #[test]

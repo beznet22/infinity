@@ -9,6 +9,7 @@ use gix_object::tree::EntryKind;
 use sandbox_core::error::SandboxError;
 
 use crate::fs::{SandboxFs, SandboxPath, resolve};
+use crate::vcs::commands::JJ_DIR;
 use crate::vcs::objects::{GIT_DIR, ObjectStore, TreeEntry};
 
 /// A person, for the commit header. Git rejects a commit without one.
@@ -69,7 +70,7 @@ fn write_tree(
 ) -> Result<Option<ObjectId>, SandboxError> {
     let mut entries = Vec::new();
     for entry in fs.list(dir)? {
-        if is_root && entry.name == GIT_DIR {
+        if is_root && (entry.name == GIT_DIR || entry.name == JJ_DIR) {
             continue;
         }
         let relative = if prefix.is_empty() {
@@ -149,6 +150,8 @@ mod tests {
         let (fs, _dir) = memory();
         fs.write(&at("a.txt"), b"a").expect("write");
         fs.write(&at("nested/b.txt"), b"b").expect("write");
+        fs.write(&at(".jj/sandbox-v1.json"), b"{}")
+            .expect("write jj state");
         let store = ObjectStore::init(fs.as_ref(), &at(".")).expect("init");
 
         let tree = write_tree_for(&store, fs.as_ref(), &at("."), true).expect("tree");
@@ -159,6 +162,10 @@ mod tests {
         assert!(
             !text.contains(".git"),
             "the object store must not contain itself"
+        );
+        assert!(
+            !text.contains(".jj"),
+            "mutable jj state must not enter committed content"
         );
     }
 
