@@ -70,6 +70,7 @@ impl Snapshot {
         limits: SnapshotLimits,
     ) -> Result<Self, SandboxError> {
         validate_limits(limits)?;
+        let _snapshot = fs.snapshot_guard()?;
         let root = resolve(SANDBOX_ROOT, ".")?;
         let mut budget = CaptureBudget::default();
         let mut files = Vec::new();

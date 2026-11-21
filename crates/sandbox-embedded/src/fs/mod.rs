@@ -143,6 +143,9 @@ pub struct DirEntry {
     pub size: u64,
 }
 
+/// A held point-in-time lease over one workspace.
+pub trait SnapshotGuard {}
+
 /// The filesystem a sandbox operates on.
 ///
 /// Deliberately small and synchronous: the shell dispatcher is synchronous by
@@ -150,6 +153,9 @@ pub struct DirEntry {
 /// synchronous call. An async trait here would force `?Send` gymnastics on wasm
 /// for no benefit.
 pub trait SandboxFs: Send + Sync {
+    /// Hold a read lease over this workspace while capturing a snapshot.
+    fn snapshot_guard(&self) -> Result<Box<dyn SnapshotGuard + '_>, SandboxError>;
+
     /// Read a whole file.
     fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError>;
 
@@ -216,7 +222,9 @@ mod native {
     use cap_std::fs::Dir;
     use cap_std_ext::dirext::CapStdExtDirExt as _;
     use sandbox_core::error::SandboxError;
+    use std::collections::BTreeMap;
     use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
     /// A sandbox rooted at a `cap-std` directory handle.
     ///
@@ -226,6 +234,30 @@ mod native {
     /// so callers get one error message instead of two.
     pub struct CapFs {
         dir: Dir,
+        transaction: Arc<RwLock<()>>,
+    }
+
+    struct CapSnapshotGuard<'a>(
+        #[expect(dead_code, reason = "held for its lifetime")] RwLockReadGuard<'a, ()>,
+    );
+
+    impl super::SnapshotGuard for CapSnapshotGuard<'_> {}
+
+    fn workspace_lock(root: &std::path::Path) -> Result<Arc<RwLock<()>>, SandboxError> {
+        static LOCKS: OnceLock<Mutex<BTreeMap<std::path::PathBuf, Weak<RwLock<()>>>>> =
+            OnceLock::new();
+        let canonical = std::fs::canonicalize(root)?;
+        let mut locks = LOCKS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .map_err(|_| SandboxError::Other("workspace lock registry is poisoned".to_owned()))?;
+        if let Some(existing) = locks.get(&canonical).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(RwLock::new(()));
+        locks.insert(canonical, Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     impl CapFs {
@@ -243,7 +275,8 @@ mod native {
             let path = path.as_ref();
             std::fs::create_dir_all(path)?;
             let dir = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
-            Ok(Self { dir })
+            let transaction = workspace_lock(path)?;
+            Ok(Self { dir, transaction })
         }
 
         /// Open the sandbox inside a host's local data directory.
@@ -258,6 +291,18 @@ mod native {
 
         fn io(&self, path: &SandboxPath) -> std::io::Result<cap_std::fs::File> {
             self.dir.open(path.as_relative())
+        }
+
+        fn read_transaction(&self) -> Result<RwLockReadGuard<'_, ()>, SandboxError> {
+            self.transaction
+                .read()
+                .map_err(|_| SandboxError::Other("workspace lock is poisoned".to_owned()))
+        }
+
+        fn write_transaction(&self) -> Result<RwLockWriteGuard<'_, ()>, SandboxError> {
+            self.transaction
+                .write()
+                .map_err(|_| SandboxError::Other("workspace lock is poisoned".to_owned()))
         }
 
         fn parent_dir(&self, relative: &str) -> std::io::Result<Dir> {
@@ -275,7 +320,12 @@ mod native {
     }
 
     impl SandboxFs for CapFs {
+        fn snapshot_guard(&self) -> Result<Box<dyn super::SnapshotGuard + '_>, SandboxError> {
+            Ok(Box::new(CapSnapshotGuard(self.read_transaction()?)))
+        }
+
         fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError> {
+            let _transaction = self.read_transaction()?;
             let mut file = self.io(path)?;
             let mut buffer = Vec::new();
             file.read_to_end(&mut buffer)?;
@@ -283,6 +333,7 @@ mod native {
         }
 
         fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             let relative = path.as_relative();
             if let Some(parent) = std::path::Path::new(&relative).parent()
                 && !parent.as_os_str().is_empty()
@@ -295,6 +346,7 @@ mod native {
         }
 
         fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             let relative = path.as_relative();
             if let Some(parent) = std::path::Path::new(&relative).parent()
                 && !parent.as_os_str().is_empty()
@@ -309,6 +361,7 @@ mod native {
         }
 
         fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             let relative = path.as_relative();
             if let Some(parent) = std::path::Path::new(&relative).parent()
                 && !parent.as_os_str().is_empty()
@@ -339,21 +392,25 @@ mod native {
         }
 
         fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             self.dir.remove_file(path.as_relative())?;
             Ok(())
         }
 
         fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             self.dir.remove_dir_all(path.as_relative())?;
             Ok(())
         }
 
         fn create_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             self.dir.create_dir_all(path.as_relative())?;
             Ok(())
         }
 
         fn list(&self, path: &SandboxPath) -> Result<Vec<DirEntry>, SandboxError> {
+            let _transaction = self.read_transaction()?;
             let mut entries = Vec::new();
             for entry in self.dir.read_dir(path.as_relative())? {
                 let entry = entry?;
@@ -369,10 +426,16 @@ mod native {
         }
 
         fn exists(&self, path: &SandboxPath) -> bool {
+            let _transaction = self
+                .read_transaction()
+                .expect("bug: workspace lock poisoned during exists");
             self.dir.metadata(path.as_relative()).is_ok()
         }
 
         fn is_dir(&self, path: &SandboxPath) -> bool {
+            let _transaction = self
+                .read_transaction()
+                .expect("bug: workspace lock poisoned during is_dir");
             self.dir
                 .metadata(path.as_relative())
                 .map(|m| m.is_dir())
@@ -380,12 +443,14 @@ mod native {
         }
 
         fn rename(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             self.dir
                 .rename(from.as_relative(), &self.dir, to.as_relative())?;
             Ok(())
         }
 
         fn copy(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.write_transaction()?;
             let relative = to.as_relative();
             if let Some(parent) = std::path::Path::new(&relative).parent()
                 && !parent.as_os_str().is_empty()
@@ -405,6 +470,7 @@ mod native {
         }
 
         fn commit(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+            let _transaction = self.read_transaction()?;
             let relative = path.as_relative();
             self.io(path)?.sync_all()?;
             #[cfg(unix)]
@@ -452,6 +518,30 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_guard_blocks_mutations_until_released() {
+        let (fs, _dir) = tests_support::memory();
+        let guard = fs.snapshot_guard().expect("bug: take snapshot guard");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let fs = fs.as_ref();
+            let path = tests_support::at("blocked.txt");
+            scope.spawn(move || {
+                fs.write(&path, b"written").expect("bug: guarded write");
+                sender.send(()).expect("bug: report guarded write");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(
+                receiver.try_recv().is_err(),
+                "a write completed while a snapshot guard was held"
+            );
+            drop(guard);
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bug: guarded write remained blocked");
+        });
+    }
 
     #[test]
     fn a_relative_path_resolves_against_the_cwd() {

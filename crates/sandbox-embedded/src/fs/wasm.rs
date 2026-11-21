@@ -4,7 +4,7 @@
 //! host clock or other operating-system service. Persistence remains split
 //! between [`crate::snapshot`] and [`crate::opfs`].
 
-use super::{DirEntry, SandboxFs, SandboxPath};
+use super::{DirEntry, SandboxFs, SandboxPath, SnapshotGuard};
 use crate::fs::SANDBOX_ROOT;
 use crate::snapshot::Snapshot;
 use sandbox_core::error::SandboxError;
@@ -60,14 +60,34 @@ pub struct MemoryMetadata {
 /// An in-memory sandbox for the browser.
 pub struct MemoryFs {
     state: RwLock<MemoryState>,
+    transaction: RwLock<()>,
 }
+
+struct MemorySnapshotGuard<'a>(
+    #[expect(dead_code, reason = "held for its lifetime")] RwLockReadGuard<'a, ()>,
+);
+
+impl SnapshotGuard for MemorySnapshotGuard<'_> {}
 
 impl MemoryFs {
     /// Create an empty sandbox.
     pub fn new() -> Self {
         Self {
             state: RwLock::new(MemoryState::new()),
+            transaction: RwLock::new(()),
         }
+    }
+
+    fn read_transaction(&self) -> Result<RwLockReadGuard<'_, ()>, SandboxError> {
+        self.transaction
+            .read()
+            .map_err(|_| SandboxError::Other("memory workspace lock is poisoned".to_owned()))
+    }
+
+    fn write_transaction(&self) -> Result<RwLockWriteGuard<'_, ()>, SandboxError> {
+        self.transaction
+            .write()
+            .map_err(|_| SandboxError::Other("memory workspace lock is poisoned".to_owned()))
     }
 
     fn read_state(&self) -> Result<RwLockReadGuard<'_, MemoryState>, SandboxError> {
@@ -150,7 +170,12 @@ impl Default for MemoryFs {
 }
 
 impl SandboxFs for MemoryFs {
+    fn snapshot_guard(&self) -> Result<Box<dyn SnapshotGuard + '_>, SandboxError> {
+        Ok(Box::new(MemorySnapshotGuard(self.read_transaction()?)))
+    }
+
     fn read(&self, path: &SandboxPath) -> Result<Vec<u8>, SandboxError> {
+        let _transaction = self.read_transaction()?;
         let key = key(path);
         let state = self.read_state()?;
         if state.directories.contains(&key) {
@@ -164,6 +189,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn write(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if state.directories.contains(&key) {
@@ -176,6 +202,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn append(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if state.directories.contains(&key) {
@@ -192,6 +219,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn create_new(&self, path: &SandboxPath, contents: &[u8]) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if state.files.contains_key(&key) || state.directories.contains(&key) {
@@ -207,6 +235,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn remove(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if state.directories.contains(&key) {
@@ -221,6 +250,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn remove_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         if !state.directories.contains(&key) {
@@ -247,12 +277,14 @@ impl SandboxFs for MemoryFs {
     }
 
     fn create_dir_all(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let key = key(path);
         let mut state = self.write_state()?;
         create_directory(&mut state, &key)
     }
 
     fn list(&self, path: &SandboxPath) -> Result<Vec<DirEntry>, SandboxError> {
+        let _transaction = self.read_transaction()?;
         let key = key(path);
         let state = self.read_state()?;
         if !state.directories.contains(&key) {
@@ -290,6 +322,10 @@ impl SandboxFs for MemoryFs {
     }
 
     fn exists(&self, path: &SandboxPath) -> bool {
+        let _transaction = self
+            .transaction
+            .read()
+            .expect("bug: memory workspace lock poisoned during exists");
         let key = key(path);
         let state = self
             .state
@@ -299,6 +335,10 @@ impl SandboxFs for MemoryFs {
     }
 
     fn is_dir(&self, path: &SandboxPath) -> bool {
+        let _transaction = self
+            .transaction
+            .read()
+            .expect("bug: memory workspace lock poisoned during is_dir");
         self.state
             .read()
             .expect("bug: memory filesystem lock poisoned during is_dir")
@@ -307,6 +347,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn rename(&self, from: &SandboxPath, to: &SandboxPath) -> Result<(), SandboxError> {
+        let _transaction = self.write_transaction()?;
         let source = key(from);
         let destination = key(to);
         let mut state = self.write_state()?;
@@ -334,6 +375,7 @@ impl SandboxFs for MemoryFs {
     }
 
     fn commit(&self, path: &SandboxPath) -> Result<(), SandboxError> {
+        let _transaction = self.read_transaction()?;
         let key = key(path);
         let state = self.read_state()?;
         if state.files.contains_key(&key) {

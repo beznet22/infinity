@@ -6,7 +6,7 @@ use crc32fast::Hasher;
 use sandbox_core::error::SandboxError;
 
 use super::{Snapshot, SnapshotFile, SnapshotLimits, validate_limits, validate_path};
-use crate::fs::{SANDBOX_ROOT, SandboxFs, resolve};
+use crate::fs::{SANDBOX_ROOT, SandboxFs, SnapshotGuard, resolve};
 
 pub(crate) const MAGIC: &[u8] = b"EDSNAP2\0";
 const LEGACY_MAGIC: &[u8] = b"EDSNAP1\0";
@@ -44,12 +44,14 @@ pub struct SnapshotStream<'a> {
     current: Option<CurrentFile>,
     finished: bool,
     crc: Hasher,
+    _snapshot: Option<Box<dyn SnapshotGuard + 'a>>,
 }
 
 impl<'a> SnapshotStream<'a> {
     /// Index a filesystem without reading file contents.
     pub fn capture(fs: &'a dyn SandboxFs, limits: SnapshotLimits) -> Result<Self, SandboxError> {
         validate_limits(limits)?;
+        let snapshot = fs.snapshot_guard()?;
         let root = resolve(SANDBOX_ROOT, ".")?;
         let mut entries = Vec::new();
         let mut budget = StreamBudget::default();
@@ -65,6 +67,7 @@ impl<'a> SnapshotStream<'a> {
             current: None,
             finished: false,
             crc: Hasher::new(),
+            _snapshot: Some(snapshot),
         })
     }
 
@@ -84,6 +87,7 @@ impl<'a> SnapshotStream<'a> {
             current: None,
             finished: false,
             crc: Hasher::new(),
+            _snapshot: None,
         })
     }
 
