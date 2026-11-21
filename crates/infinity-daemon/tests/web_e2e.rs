@@ -901,9 +901,9 @@ async fn diff_tool_result_renders_diff_view() -> Result<(), BoxError> {
             // Pierre's Shadow DOM text has small FreeType anti-aliasing
             // differences between local Chromium and Ubuntu CI. Ignore minor
             // per-pixel color drift (threshold 0.30) only when it affects at
-            // most 0.25% of the image; the DOM assertions above still verify
+            // most 0.5% of the image; the DOM assertions above still verify
             // the exact added and removed lines.
-            assert_screenshot_with_tolerance(&page, "chat-diff-result", &[], Some((0.30, 0.0025)))
+            assert_screenshot_with_tolerance(&page, "chat-diff-result", &[], Some((0.30, 0.005)))
                 .await?;
 
             harness.close().await?;

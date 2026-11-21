@@ -100,38 +100,60 @@ else
     echo '  (skipped: needs `rustup target add aarch64-linux-android` and an NDK)'
 fi
 
+step "Embedded sandbox scenarios"
+SCRIPTS=crates/sandbox-embedded/examples/api_scenarios/scripts
+WEB=crates/sandbox-embedded/examples/api_scenarios/web
+"$SCRIPTS/run-desktop.bash" || fail "desktop embedded-sandbox scenarios failed"
+if [ ! -d "$WEB/node_modules/playwright" ]; then
+    fail "Playwright is not installed for the embedded-sandbox matrix (run 'npm ci --prefix $WEB --include=dev')"
+fi
+if ! ls "${HOME}/.cache/ms-playwright"/chromium*-1223 > /dev/null 2>&1 \
+    || ! ls "${HOME}/.cache/ms-playwright"/firefox-* > /dev/null 2>&1 \
+    || ! ls "${HOME}/.cache/ms-playwright"/webkit-* > /dev/null 2>&1; then
+    fail "headless browsers are missing (run 'npx playwright@1.60.0 install chromium firefox webkit')"
+fi
+SANDBOX_API_WASM_MODE=matrix "$SCRIPTS/run-wasm.bash" \
+    || fail "Chromium/Firefox/WebKit embedded-sandbox matrix failed"
+if [ -n "${SANDBOX_ANDROID_SERIAL:-}" ]; then
+    "$SCRIPTS/run-android.bash" "$SANDBOX_ANDROID_SERIAL" \
+        || fail "physical Android embedded-sandbox scenarios failed"
+    pass "Desktop, browser matrix and physical Android passed"
+else
+    pass "Desktop and browser matrix passed (set SANDBOX_ANDROID_SERIAL for the device leg)"
+fi
+
 step "Web UI e2e (Playwright)"
 # Requires npm (the bundled-web build script runs vite) and the Playwright
 # chromium build matching playwright-rs's bundled driver (1.60 → r1223):
 #   npx playwright@1.60.0 install chromium
-if command -v npm > /dev/null 2>&1 && ls "${HOME}/.cache/ms-playwright"/chromium*-1223 > /dev/null 2>&1; then
-    # npm needs a writable cache; fall back to a temp dir when ~/.npm isn't
-    # writable (e.g. sandboxed environments).
-    if ! [ -w "${HOME}/.npm" ]; then
-        export npm_config_cache="${npm_config_cache:-${TMPDIR:-/tmp}/npm-cache}"
-    fi
-    cargo clippy -p infinity-daemon --features e2e-web --all-targets -- -D warnings || fail "web e2e clippy warnings found"
-    cargo test -p infinity-daemon --features e2e-web --test web_e2e || fail "web e2e tests failed"
-    pass "Web UI e2e tests passed"
-else
-    echo '  (skipped: run `npx playwright@1.60.0 install chromium` to install Playwright 1.60 chromium)'
+if ! command -v npm > /dev/null 2>&1 || ! ls "${HOME}/.cache/ms-playwright"/chromium*-1223 > /dev/null 2>&1; then
+    fail "Web UI e2e prerequisites missing: install npm and run 'npx playwright@1.60.0 install chromium'"
 fi
+# npm needs a writable cache; fall back to a temp dir when ~/.npm isn't
+# writable (e.g. sandboxed environments).
+if ! [ -w "${HOME}/.npm" ]; then
+    export npm_config_cache="${npm_config_cache:-${TMPDIR:-/tmp}/npm-cache}"
+fi
+# Some hosts set `omit=dev` globally; the bundled UI build needs tsc/vite.
+export npm_config_include=dev
+cargo clippy -p infinity-daemon --features e2e-web --all-targets -- -D warnings || fail "web e2e clippy warnings found"
+cargo test -p infinity-daemon --features e2e-web --test web_e2e || fail "web e2e tests failed"
+pass "Web UI e2e tests passed"
 
 step "THIRD-PARTY file"
-if command -v cargo-about > /dev/null 2>&1; then
-    EXPECTED="$(mktemp)"
-    cp THIRD-PARTY "$EXPECTED" 2>/dev/null || true
-    bash scripts/generate-third-party.sh > /dev/null 2>&1
-    if [ -f "$EXPECTED" ] && diff -q "$EXPECTED" THIRD-PARTY > /dev/null 2>&1; then
-        pass "THIRD-PARTY file is up to date"
-    elif [ ! -f "$EXPECTED" ] || [ ! -s "$EXPECTED" ]; then
-        pass "THIRD-PARTY file generated (commit it)"
-    else
-        fail "THIRD-PARTY file is stale (run 'bash scripts/generate-third-party.sh' and commit)"
-    fi
-    rm -f "$EXPECTED"
-else
-    echo '  (skipped: run `cargo install cargo-about --features cli` to install `cargo-about`)'
+if ! command -v cargo-about > /dev/null 2>&1; then
+    fail "cargo-about is missing (run 'cargo install cargo-about --features cli')"
 fi
+EXPECTED="$(mktemp)"
+cp THIRD-PARTY "$EXPECTED" 2>/dev/null || true
+bash scripts/generate-third-party.sh > /dev/null 2>&1
+if [ -f "$EXPECTED" ] && diff -q "$EXPECTED" THIRD-PARTY > /dev/null 2>&1; then
+    pass "THIRD-PARTY file is up to date"
+elif [ ! -f "$EXPECTED" ] || [ ! -s "$EXPECTED" ]; then
+    pass "THIRD-PARTY file generated (commit it)"
+else
+    fail "THIRD-PARTY file is stale (run 'bash scripts/generate-third-party.sh' and commit)"
+fi
+rm -f "$EXPECTED"
 
 echo -e "\n${GREEN}${BOLD}All checks passed.${RESET}"
