@@ -167,6 +167,31 @@ pub async fn run(fs: Arc<dyn SandboxFs>, phase: &str) -> Report {
             Snapshot::decode(&captured.encode()).map_err(error)? == captured,
             "capture round trip",
         )?;
+        #[cfg(target_family = "wasm")]
+        {
+            let mut memory = sandbox_embedded::fs::MemoryFs::new();
+            memory.write(&at("keep.txt")?, b"keep me").map_err(error)?;
+            let hostile = Snapshot {
+                files: vec![
+                    SnapshotFile {
+                        path: "prefix.txt".to_owned(),
+                        bytes: b"partial".to_vec(),
+                    },
+                    SnapshotFile {
+                        path: "../escape.txt".to_owned(),
+                        bytes: b"outside".to_vec(),
+                    },
+                ],
+            };
+            require(
+                memory.restore(&hostile).is_err(),
+                "hostile restore accepted",
+            )?;
+            require(
+                memory.read(&at("keep.txt")?).map_err(error)? == b"keep me",
+                "failed restore discarded the live workspace",
+            )?;
+        }
         Ok(format!(
             "manual and captured snapshots round-trip; captured_files={}",
             captured.len()

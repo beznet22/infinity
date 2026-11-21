@@ -54,12 +54,18 @@ impl MemoryFs {
 
     /// Replace the whole tree from a snapshot.
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), SandboxError> {
-        self.state = RwLock::new(MemoryState::new());
+        let mut staged = MemoryState::new();
         for file in &snapshot.files {
             let relative = file.path.trim_start_matches('/');
             let path = super::resolve(SANDBOX_ROOT, relative)?;
-            self.write(&path, &file.bytes)?;
+            let key = key(&path);
+            if staged.directories.contains(&key) {
+                return Err(io(ErrorKind::InvalidInput, format!("not a file: {key}")));
+            }
+            create_parents(&mut staged, &key)?;
+            staged.files.insert(key, file.bytes.clone());
         }
+        self.state = RwLock::new(staged);
         Ok(())
     }
 }
