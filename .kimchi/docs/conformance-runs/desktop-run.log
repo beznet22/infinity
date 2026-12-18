@@ -1,0 +1,22 @@
+CONFORMANCE_REPORT_BEGIN
+{
+  "platform": "linux",
+  "checks": [
+    {
+      "name": "streaming_turn",
+      "passed": true,
+      "detail": "events streamed, usage total=16, history=2, replay=2"
+    },
+    {
+      "name": "tool_round_trip",
+      "passed": true,
+      "detail": "two completion rounds, tool call/result persisted, history=4"
+    },
+    {
+      "name": "interrupt_turn",
+      "passed": true,
+      "detail": "user text interrupted the active stream and restarted a completion"
+    }
+  ]
+}
+CONFORMANCE_REPORT_END

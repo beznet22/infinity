@@ -23,3 +23,5 @@ jj-layer/
 /release.log
 
 .dev.vars
+
+.commandcode

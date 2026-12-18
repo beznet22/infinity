@@ -3,7 +3,7 @@
 Living **status** tracker (the *spec* is [`implementation-plan.md`](./implementation-plan.md)).
 Legend: ✅ done · 🔶 in progress · ⬜ pending · 🚫 blocked.
 
-Docs: [`HANDOFF.md`](./HANDOFF.md) **consumer-app integration and remediation guide** · [`overview.md`](./overview.md) blueprint · [`audit.md`](./audit.md) claim-by-claim audit · [`decisions.md`](./decisions.md) D1–D64 · [`implementation-plan.md`](./implementation-plan.md) original chunk spec · evidence note `.kimchi/docs/wasm-overview-external-verification.md`.
+Docs: [`HANDOFF.md`](./HANDOFF.md) **consumer-app integration and remediation guide** · [`infinity-wasm-gap-audit.md`](./infinity-wasm-gap-audit.md) native-parity audit · [`overview.md`](./overview.md) blueprint · [`audit.md`](./audit.md) claim-by-claim audit · [`decisions.md`](./decisions.md) D1–D64 · [`implementation-plan.md`](./implementation-plan.md) original chunk spec · evidence note `.kimchi/docs/wasm-overview-external-verification.md`.
 
 > The original phase rows below record stages of implementation, not a single finished product. Follow the later decisions and chunk log for the latest state. In particular, durable core model context, stable session identity, an integrated browser driver, and a working desktop GUI are **not** completed; the handoff identifies these as required target-app work.
 

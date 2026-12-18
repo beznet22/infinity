@@ -1,0 +1,3 @@
+SANDBOX_API_REPORT_BEGIN
+{"platform":"native","phase":"verify","results":[{"name":"restart_persistence","passed":true,"details":"persist/restart.txt survived a separate process invocation"}]}
+SANDBOX_API_REPORT_END

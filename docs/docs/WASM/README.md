@@ -8,6 +8,7 @@ Documentation for forking Infinity into a hybrid runtime (on-device Android + in
 | [`DEBUGGING.md`](./DEBUGGING.md) | Field guide to the debug loops used here: adb artifacts/logcat, Android WebView CDP, headless-Chrome CDP, storage/DB inspection, local relay probes, and the failure signatures that look like hangs. |
 | [`overview.md`](./overview.md) | The fork blueprint (§1–§10): worktree strategy, core pillars, Android/Tauri architecture, trait adapters, reference repos, layout, build order, WASM toolchain, readiness analysis, design ideas. |
 | [`audit.md`](./audit.md) | Claim-by-claim audit of the original overview (53 rows / 54 verdicts), feature-preservation map, Appendix C (compiler-verified wasm readiness). |
+| [`infinity-wasm-gap-audit.md`](./infinity-wasm-gap-audit.md) | **Native-parity audit of `infinity-wasm`**: what executes, what only compiles, what is missing, store/transport/sandbox gaps, and the work required for a full browser Infinity host. |
 | [`decisions.md`](./decisions.md) | Decisions D1–D64 with options, evidence, limitations and rejected alternatives; later entries supersede earlier “next step” text. |
 | [`implementation-plan.md`](./implementation-plan.md) | Phase 0–4 chunk spec (what to build, in what order, with acceptance criteria). |
 | [`PROGRESS.md`](./PROGRESS.md) | Living status tracker: what is done, what is next, gate states. |

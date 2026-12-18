@@ -1,0 +1,5 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running `target/api-scenarios-standalone/debug/api_scenarios --workspace /tmp/sandbox-embedded-desktop.Ns9bTM --phase verify`
+SANDBOX_API_REPORT_BEGIN
+{"platform":"native","phase":"verify","results":[{"name":"restart_persistence","passed":true,"details":"persist/restart.txt survived a separate process invocation"}]}
+SANDBOX_API_REPORT_END

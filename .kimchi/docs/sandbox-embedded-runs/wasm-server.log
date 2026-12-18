@@ -1,0 +1,113 @@
+127.0.0.1 - - [21/Nov/2026 14:23:43] "GET / HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/runner.js HTTP/1.1" 200 -
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 54138)
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/socketserver.py", line 692, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.12/http/server.py", line 1311, in finish_request
+    self.RequestHandlerClass(request, client_address, self,
+  File "/usr/lib/python3.12/http/server.py", line 672, in __init__
+    super().__init__(*args, **kwargs)
+  File "/usr/lib/python3.12/socketserver.py", line 761, in __init__
+    self.handle()
+  File "/usr/lib/python3.12/http/server.py", line 436, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
+    method()
+  File "/usr/lib/python3.12/http/server.py", line 679, in do_GET
+    self.copyfile(f, self.wfile)
+  File "/usr/lib/python3.12/http/server.py", line 878, in copyfile
+    shutil.copyfileobj(source, outputfile)
+  File "/usr/lib/python3.12/shutil.py", line 204, in copyfileobj
+    fdst_write(buf)
+  File "/usr/lib/python3.12/socketserver.py", line 840, in write
+    self._sock.sendall(b)
+ConnectionResetError: [Errno 104] Connection reset by peer
+----------------------------------------
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:44] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:46] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html?mode=quota HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:46] "GET /crates/sandbox-embedded/examples/api_scenarios/web/runner.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:46] "GET /crates/sandbox-embedded/examples/api_scenarios/web/worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:46] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:46] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] code 404, message File not found
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /favicon.ico HTTP/1.1" 404 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /crates/sandbox-embedded/examples/api_scenarios/web/runner.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] code 404, message File not found
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /favicon.ico HTTP/1.1" 404 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /crates/sandbox-embedded/examples/api_scenarios/web/worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:48] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:50] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:50] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:50] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] code 404, message File not found
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /favicon.ico HTTP/1.1" 404 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:51] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 304 -
+127.0.0.1 - - [21/Nov/2026 14:23:53] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:53] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:53] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 54462)
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/socketserver.py", line 692, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/usr/lib/python3.12/http/server.py", line 1311, in finish_request
+    self.RequestHandlerClass(request, client_address, self,
+  File "/usr/lib/python3.12/http/server.py", line 672, in __init__
+    super().__init__(*args, **kwargs)
+  File "/usr/lib/python3.12/socketserver.py", line 761, in __init__
+    self.handle()
+  File "/usr/lib/python3.12/http/server.py", line 436, in handle
+    self.handle_one_request()
+  File "/usr/lib/python3.12/http/server.py", line 424, in handle_one_request
+    method()
+127.0.0.1 - - [21/Nov/2026 14:23:53] "GET /crates/sandbox-embedded/examples/api_scenarios/web/index.html?mode=core HTTP/1.1" 200 -
+  File "/usr/lib/python3.12/http/server.py", line 679, in do_GET
+    self.copyfile(f, self.wfile)
+  File "/usr/lib/python3.12/http/server.py", line 878, in copyfile
+    shutil.copyfileobj(source, outputfile)
+  File "/usr/lib/python3.12/shutil.py", line 204, in copyfileobj
+    fdst_write(buf)
+  File "/usr/lib/python3.12/socketserver.py", line 840, in write
+    self._sock.sendall(b)
+BrokenPipeError: [Errno 32] Broken pipe
+----------------------------------------
+127.0.0.1 - - [21/Nov/2026 14:23:53] "GET /crates/sandbox-embedded/examples/api_scenarios/web/runner.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /crates/sandbox-embedded/examples/api_scenarios/web/worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock.html HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /crates/sandbox-embedded/examples/api_scenarios/web/lock-worker.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -
+127.0.0.1 - - [21/Nov/2026 14:23:54] "GET /target/sandbox-embedded-api-web/api_scenarios_bg.wasm HTTP/1.1" 200 -

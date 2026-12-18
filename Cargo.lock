@@ -3399,6 +3399,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "infinity-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "infinity-agent-core",
+ "infinity-provider-protocol",
+ "infinity-wasm",
+ "rap-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "infinity-daemon"
 version = "0.2.0"
 dependencies = [

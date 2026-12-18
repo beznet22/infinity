@@ -70,6 +70,10 @@ else
 fi
 pass "All tests passed"
 
+step "Host conformance (desktop)"
+crates/infinity-conformance/scripts/run-desktop.bash || fail "desktop host conformance failed"
+pass "Desktop streaming, tool round-trip, and interrupt scenarios passed"
+
 step "Doctests"
 # `--all-targets` does not include doctests. This covers rustdoc examples in
 # library crates and the documentation code examples, which the
@@ -84,6 +88,9 @@ step "WASM readiness (wasm32-unknown-unknown)"
 if rustup target list --installed | grep -qx wasm32-unknown-unknown; then
     bash scripts/check-wasm.bash || fail "WASM readiness gate failed"
     pass "WASM readiness gate matches the expected Phase 0 state"
+    cargo test -p infinity-conformance --target wasm32-unknown-unknown \
+        || fail "WASM host conformance failed (check wasm-bindgen-test-runner version)"
+    pass "Browser streaming, tool round-trip, and interrupt scenarios passed"
 else
     echo '  (skipped: run `rustup target add wasm32-unknown-unknown`)'
 fi
@@ -96,6 +103,14 @@ if rustup target list --installed | grep -qx aarch64-linux-android \
     && { [ -n "${NDK_HOME:-}" ] || [ -d "${ANDROID_HOME:-/nonexistent}/ndk" ]; }; then
     bash scripts/check-android.bash || fail "Android readiness gate failed"
     pass "Android readiness gate passed"
+    if [ -n "${CONFORMANCE_ANDROID_SERIAL:-}" ]; then
+        ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}" \
+            crates/infinity-conformance/scripts/run-android.bash "$CONFORMANCE_ANDROID_SERIAL" \
+            || fail "physical Android host conformance failed"
+        pass "Android streaming, tool round-trip, and interrupt scenarios passed"
+    else
+        echo '  (skipped: set CONFORMANCE_ANDROID_SERIAL for the device leg)'
+    fi
 else
     echo '  (skipped: needs `rustup target add aarch64-linux-android` and an NDK)'
 fi

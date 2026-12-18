@@ -9,6 +9,7 @@
 Companion reading:
 
 - [`README.md`](./README.md) — target-dependent compilation rules.
+- [`infinity-wasm-gap-audit.md`](./infinity-wasm-gap-audit.md) — native-parity audit: what the browser crate executes, what is missing, and the consumer work required.
 - [`DEBUGGING.md`](./DEBUGGING.md) — how to observe each platform when a change
   appears to hang.
 - [`overview.md`](./overview.md) — architectural background.

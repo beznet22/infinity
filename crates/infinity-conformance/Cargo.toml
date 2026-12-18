@@ -1,0 +1,33 @@
+[package]
+name = "infinity-conformance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Cross-platform host conformance scenarios for the Infinity agent runtime."
+
+[[bin]]
+name = "infinity-conformance"
+path = "src/main.rs"
+
+[dependencies]
+infinity-agent-core = { path = "../infinity-agent-core" }
+infinity-provider-protocol = { path = "../infinity-provider-protocol", features = ["mock"] }
+rap-protocol = { path = "../rap-protocol" }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+infinity-wasm = { path = "../infinity-wasm" }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true

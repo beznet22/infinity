@@ -31,6 +31,7 @@ CRATES=(
     sandbox-core
     infinity-mcp-bridge
     infinity-host
+    infinity-conformance
 )
 
 # Map the Rust target to the NDK clang prefix and the env-var suffix.

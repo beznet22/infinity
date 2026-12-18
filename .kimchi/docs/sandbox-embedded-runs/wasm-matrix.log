@@ -1,0 +1,1 @@
+{"passed":true,"engines":{"chromium":{"scenarios":{"opfs":true},"contention":{"waited":1256,"recoveryMs":6},"quota":true},"firefox":{"scenarios":{"opfs":true},"contention":{"waited":1348,"recoveryMs":9}},"webkit":{"scenarios":{"opfs":false},"contention":{"waited":1259,"recoveryMs":9}}}}
