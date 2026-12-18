@@ -16,7 +16,6 @@ use infinity_provider_rig::RigCompletionModel;
 use rap_client::http::{InMemoryToolsetCache, SimpleHttpClient};
 use rig::client::CompletionClient;
 use sandbox_core::executor::{ExecRequest, ProcessSandboxExecutor, SandboxExecutor};
-use sandbox_embedded::fs::SandboxFs as _;
 use serde::{Deserialize, Serialize};
 use infinity_sync::EventStore;
 use tauri::Manager;
@@ -61,10 +60,6 @@ pub struct HostHealth {
     pub sandbox_status: i32,
     /// Captured stdout of the sandbox probe.
     pub sandbox_stdout: String,
-    /// Exit status of the embedded in-process sandbox probe.
-    pub embedded_status: i32,
-    /// Captured stdout of the embedded in-process sandbox probe.
-    pub embedded_stdout: String,
 }
 
 /// Run a command through the sandbox executor and report the result.
@@ -80,26 +75,11 @@ async fn probe() -> Result<HostHealth, String> {
         .await
         .map_err(|error| error.to_string())?;
 
-    let embedded_root = std::env::temp_dir().join("infinity-hybrid-embedded");
-    std::fs::create_dir_all(&embedded_root)
-        .map_err(|error| format!("create embedded sandbox root: {error}"))?;
-    let fs = sandbox_embedded::fs::CapFs::open(&embedded_root)
-        .map_err(|error| format!("open embedded sandbox: {error}"))?;
-    let probe_path = sandbox_embedded::resolve(sandbox_embedded::SANDBOX_ROOT, "probe.txt")
-        .map_err(|error| error.to_string())?;
-    fs.write(&probe_path, b"embedded-on-android")
-        .map_err(|error| format!("write embedded probe: {error}"))?;
-    fs.commit(&probe_path)
-        .map_err(|error| format!("commit embedded probe: {error}"))?;
-    let embedded = sandbox_embedded::dispatch::Shell::new(&fs).run("cat probe.txt");
-
     Ok(HostHealth {
         app_version: env!("CARGO_PKG_VERSION"),
         target: std::env::consts::ARCH,
         sandbox_status: output.status,
         sandbox_stdout: output.stdout_text().trim().to_owned(),
-        embedded_status: embedded.status,
-        embedded_stdout: embedded.stdout.trim().to_owned(),
     })
 }
 

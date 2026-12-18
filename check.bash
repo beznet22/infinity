@@ -100,28 +100,6 @@ else
     echo '  (skipped: needs `rustup target add aarch64-linux-android` and an NDK)'
 fi
 
-step "Embedded sandbox scenarios"
-SCRIPTS=crates/sandbox-embedded/examples/api_scenarios/scripts
-WEB=crates/sandbox-embedded/examples/api_scenarios/web
-"$SCRIPTS/run-desktop.bash" || fail "desktop embedded-sandbox scenarios failed"
-if [ ! -d "$WEB/node_modules/playwright" ]; then
-    fail "Playwright is not installed for the embedded-sandbox matrix (run 'npm ci --prefix $WEB --include=dev')"
-fi
-if ! ls "${HOME}/.cache/ms-playwright"/chromium*-1223 > /dev/null 2>&1 \
-    || ! ls "${HOME}/.cache/ms-playwright"/firefox-* > /dev/null 2>&1 \
-    || ! ls "${HOME}/.cache/ms-playwright"/webkit-* > /dev/null 2>&1; then
-    fail "headless browsers are missing (run 'npx playwright@1.60.0 install chromium firefox webkit')"
-fi
-SANDBOX_API_WASM_MODE=matrix "$SCRIPTS/run-wasm.bash" \
-    || fail "Chromium/Firefox/WebKit embedded-sandbox matrix failed"
-if [ -n "${SANDBOX_ANDROID_SERIAL:-}" ]; then
-    "$SCRIPTS/run-android.bash" "$SANDBOX_ANDROID_SERIAL" \
-        || fail "physical Android embedded-sandbox scenarios failed"
-    pass "Desktop, browser matrix and physical Android passed"
-else
-    pass "Desktop and browser matrix passed (set SANDBOX_ANDROID_SERIAL for the device leg)"
-fi
-
 step "Web UI e2e (Playwright)"
 # Requires npm (the bundled-web build script runs vite) and the Playwright
 # chromium build matching playwright-rs's bundled driver (1.60 → r1223):

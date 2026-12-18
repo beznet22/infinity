@@ -1,6 +1,6 @@
 # `infinity-wasm` audit
 
-**Date:** 2026-11-19 · **Branch:** `feat/wasm-android-hybrid` · **Crate:** 1,410 lines across five
+**Date:** 2026-11-19 · **Branch:** `feat/wasm-android-hybrid` · **Crate:** 1,386 lines across five
 source files.
 
 Method: every file read in full, then each claim checked against the code or the in-memory
@@ -14,7 +14,7 @@ Items 1–5 and 8 of the work order below are **done and verified**; 6–7 remai
 |---|---|---|
 | 1 | Remove `infinity-host` | ✅ removed; wasm build still passes |
 | 2 | Add a wasm test harness | ✅ **5 tests run in a real browser and pass** |
-| 3 | `sandbox_backend()` → `"embedded"` | ✅ matches `sandbox_embedded::BACKEND_ID` |
+| 3 | `sandbox_backend()` / `BrowserSandbox` | ✅ **removed** — the sandbox is the host/consumer's (e.g. `edapex-sandbox`), not this crate's |
 | 4 | Report `context_window` instead of fabricating it | ✅ caller-supplied; `0` when unknown |
 | 5 | `Op::Exists` via `count` | ✅ no longer deserialises the record |
 | 6 | Append-only message rows | ⬜ schema change, not started |
@@ -34,6 +34,9 @@ test the_browser_timer_sleeps_and_resolves ... ok
 test an_unknown_thread_does_not_exist ... ok
 test result: ok. 5 passed; 0 failed
 ```
+
+(The sixth test in that run, `the_browser_host_runs_and_persists_a_sandbox`, went with the
+sandbox when the fork dropped `crates/sandbox-embedded`; see item 6 below.)
 
 The timer test was verified by **deliberately replacing the wasm sleep with a no-op** — it then
 failed, which is the only thing that distinguishes a real test from a passing formality.
@@ -169,12 +172,13 @@ pub fn sandbox_backend() -> &'static str {
 ```
 
 Three problems. It is a sentence where a caller needs an identifier. It says "planned" — which is
-now false: `sandbox-embedded` exists and its `BACKEND_ID` is `"embedded"`. And **nothing reads it**
-(verified: the only hit in the workspace is a comment in `sandbox-embedded`'s own test).
+now false: `sandbox-embedded` existed and its `BACKEND_ID` was `"embedded"`. And **nothing read
+it** (verified: the only hit in the workspace was a comment in `sandbox-embedded`'s own test).
 
-**Fix:** return `&'static str` with the value `"embedded"`, or delete the function and let the host
-publish the value from `sandbox_embedded::BACKEND_ID`. Whichever, the two crates should not each
-carry their own answer to "what is the sandbox backend".
+**Fix (done, by deletion):** `sandbox_backend()`, `BrowserSandbox`, `src/sandbox.rs`, the
+`js` feature and the `sandbox-embedded`/`sandbox-core` dependencies are gone. The fork no longer
+ships an embedded sandbox — it lives in the consumer repo as `edapex-sandbox` — so this crate has
+no sandbox backend to name, and one crate fewer to answer the question twice.
 
 ### 7. Capabilities are hardcoded rather than reported
 
@@ -197,10 +201,10 @@ window as a parameter and refuse to guess.
 | Where | Observation |
 |---|---|
 | `Cargo.toml:37` | `reqwest = { workspace = true }` sits in the `cfg(target_family = "wasm")` block, so it resolves to the workspace's `features = ["json", "default-tls", "multipart", "stream"]` (`Cargo.toml:54`). `default-tls` on a wasm target is the wrong configuration — `reqwest`'s browser backend uses the JS `fetch` API and needs no TLS provider. It happens not to break today (the wasm build succeeds), but it is the same shape of mistake that left `sandbox-core` unbuildable for Android via `aws-lc-sys`; see `PARITY.md` §2. Worth checking whether `default-tls` is compiled at all for wasm before treating this as a defect rather than a smell. |
-| `lib.rs:3-14` | The module table claims "Sandbox: a Wasm interpreter". There is none in this crate; it lives in `sandbox-embedded`. The doc overstates what the file contains. |
+| `lib.rs:3-14` | The module table claimed "Sandbox: a Wasm interpreter". There is none in this crate; `sandbox-embedded` had it. The row now says the host/consumer supplies the sandbox, so it states what the file contains. |
 | `conversation_store.rs:43-46` | `message_ids` is documented as "kept here so the shape stays faithful if a backend ever needs them" — but nothing reads it, and `append` pushes to it in lockstep with `messages`. Two parallel `Vec`s that must not diverge is a latent bug with no current benefit. |
 | `state_store.rs:22` / `conversation_store.rs:18` | Two separate IndexedDB databases (`infinity-agent-state`, `infinity-agent-history`), each with its own `open()`. Not wrong, but a page reload now depends on two independent upgrade paths succeeding. |
-| `browser.rs:173-176` | Parses `choices[0].message.content` with `.as_str().unwrap_or_default()`. A provider returning a malformed body yields an **empty** answer rather than an error — the same "empty looks like success" failure mode the sandbox crate is built to avoid. |
+| `browser.rs:173-176` | Parses `choices[0].message.content` with `.as_str().unwrap_or_default()`. A provider returning a malformed body yields an **empty** answer rather than an error — the same "empty looks like success" failure mode the consumer's `edapex-sandbox` is built to avoid. |
 | `conversation_store.rs:271-340` | `apply`'s `other =>` arm ends with `_ => Reply::Unit` (`:336`), a wildcard that would silently absorb a future `Op` variant. Exhaustive matching would catch an added variant at compile time. |
 
 ---
@@ -233,7 +237,7 @@ Each item is independently shippable, in this order:
 |---|---|---|
 | 1 | Remove `infinity-host` from `Cargo.toml` | One line; it is unused, and it is the last dependency in the workspace on a crate the fork plans to delete |
 | 2 | Add `wasm-bindgen-test` and a smoke test | Everything after this becomes verifiable instead of inspectable |
-| 3 | `sandbox_backend()` → `"embedded"` | Reconciles this crate with `sandbox-embedded`'s `BACKEND_ID` |
+| 3 | ~~`sandbox_backend()` → `"embedded"`~~ | Superseded: both the function and the crate it named were removed from the fork |
 | 4 | Report `context_window` instead of hardcoding it | The one defect here with a real behavioural consequence |
 | 5 | `Op::Exists` via `get_key` | Small, contained, and on a hot path |
 | 6 | Append-only message rows | Schema change; needs a fixture and a migration note |
@@ -243,6 +247,7 @@ Each item is independently shippable, in this order:
 Items 1–5 are contained. Items 6–7 change the on-disk shape, so they need the same fixture-plus-test
 treatment every other wire change in this repo gets.
 
-**Not proposed:** replacing the two IndexedDB stores with `sandbox-embedded`'s snapshot format. They
+**Not proposed:** replacing the two IndexedDB stores with an embedded sandbox's snapshot format (the
+consumer's `edapex-sandbox`). They
 solve different problems — one is a durable key/value store the core depends on, the other is a file
 tree. Merging them would couple the agent loop to the sandbox.

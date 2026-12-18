@@ -21,14 +21,14 @@ On a real device (Android 13, arm64-v8a), installed and launched headlessly:
 
 ```json
 { "app_version": "0.1.0", "target": "aarch64", "sandbox_status": 0,
-  "sandbox_stdout": "infinity-on-android",
-  "embedded_status": 0, "embedded_stdout": "embedded-on-android" }
+  "sandbox_stdout": "infinity-on-android" }
 ```
 
-The second probe runs `sandbox-embedded` natively inside the app: `CapFs` writes and commits
-`probe.txt`, then the in-process shell reads it back. This is distinct from the WASM host and from
-`ProcessSandboxExecutor`; it verifies the embedded backend's descriptor-isolated filesystem and
-dispatcher on Android SELinux.
+Earlier revisions of this archetype also ran a second probe against the fork's in-process
+`sandbox-embedded` crate (`CapFs` writes and commits `probe.txt`, then the in-process shell reads it
+back, proving descriptor-isolated filesystem and dispatcher behaviour on Android SELinux). That
+crate left the fork — the embedded sandbox now lives in the consumer repo as `edapex-sandbox` — so
+the probe and the `embedded_status`/`embedded_stdout` fields went with it.
 
 The device run also caught a real bug: `ProcessSandboxExecutor` spawned with a
 cwd that did not exist yet (`ENOENT`). The executor now creates its root (and an
